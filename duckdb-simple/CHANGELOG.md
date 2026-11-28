@@ -22,6 +22,9 @@ for the upgrade instructions.
   settings and macros do not change a read. The `Variant` payload keeps its
   form. DuckDB 2.1 converts a VARIANT of at most 127 nested levels below its
   root, and raises an Invalid Input Error for a deeper value.
+- Add `createCollation` to `Database.DuckDB.Simple`, `Function`, and
+  `Extension`. It registers a Haskell function from text to text as a
+  collation, which `COLLATE name` uses to compare and sort text.
 - Add `profilingInformation` to `Database.DuckDB.Simple.QueryMetrics`. It
   renders the last profile as the profiler of DuckDB prints it, for example as
   JSON or as a query tree.

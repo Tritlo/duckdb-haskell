@@ -100,7 +100,8 @@ is idempotent. `open` and `withConnection` continue to create private parents.
   collections.
 
 The pinned V2 API does not expose custom file-system registration or collation
-lookup. DuckDB 2.0 rejects an ARRAY type with zero elements. An empty LIST is
+lookup. `createCollation` registers a collation as a scalar function in the
+schema `collations`. DuckDB 2.0 rejects an ARRAY type with zero elements. An empty LIST is
 valid. The direct `query_` and `execute_` paths support statements that expand
 during parsing, including dynamic PIVOT. Prepared dynamic PIVOT supports
 repeated execution with a changing schema. It does not support parameters or a

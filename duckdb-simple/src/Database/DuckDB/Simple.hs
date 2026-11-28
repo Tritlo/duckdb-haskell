@@ -104,6 +104,7 @@ module Database.DuckDB.Simple (
   LogicalTypeId (..),
   createFunction,
   createFunctionWithState,
+  createCollation,
   deleteFunction,
 
   -- * User-defined table functions
@@ -142,6 +143,7 @@ import Database.DuckDB.Simple.Function (
   Function (..),
   TypedRow,
   createAggregate,
+  createCollation,
   createFunction,
   createFunctionWithState,
   createTableFunction,

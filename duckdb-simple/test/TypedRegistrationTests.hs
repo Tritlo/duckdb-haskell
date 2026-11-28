@@ -127,6 +127,7 @@ typedRegistrationTests =
     , testCase "typed registration rejects a type with no declaration" testNoDeclaration
     , testCase "a newtype with a sized ARRAY type text declares an ARRAY in each position" testSizedArray
     , testCase "record field outside the range of its declared type" testRecordFieldRange
+    , testCase "a collation compares and sorts by the result of its function" testCollation
     , testCase "table function runs one time for each scan" testTableRuns
     , -- A defect can make the scan run without end. Then the time limit fails
       -- the case. The limit is long, because the suite also runs under Valgrind.
@@ -2021,3 +2022,14 @@ closureScan :: IORef Int64 -> [Text] -> IO (Maybe Replacement)
 closureScan token parts = do
   void (readIORef token)
   pure (if parts == ["closure_table"] then Just (ReplaceWithQuery "SELECT 42::BIGINT AS value") else Nothing)
+
+-- | A collation compares and sorts by its function. Only a combinable
+-- collation can follow another collation.
+testCollation :: Assertion
+testCollation = withConnection ":memory:" \conn -> do
+  createCollation conn "haskell_ci" False Text.toLower
+  createCollation conn "haskell_ci_combinable" True Text.toLower
+  query_ conn "SELECT 'ABC' COLLATE haskell_ci = 'abc', 'B' COLLATE haskell_ci < 'a'" >>= (@?= [(True, False)])
+  query_ conn "SELECT s FROM (VALUES ('b'), ('A'), ('c')) t(s) ORDER BY s COLLATE haskell_ci" >>= (@?= map Only ["A", "b", "c" :: Text])
+  query_ conn "SELECT 'ABC' COLLATE nfc.haskell_ci_combinable = 'abc'" >>= (@?= [Only True])
+  assertSqlError "" (query_ conn "SELECT 'ABC' COLLATE nfc.haskell_ci = 'abc'" :: IO [Only Bool])

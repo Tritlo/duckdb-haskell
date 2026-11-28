@@ -58,6 +58,7 @@ module Database.DuckDB.Simple.Function (
   LogicalTypeId (..),
   createFunction,
   createFunctionWithState,
+  createCollation,
   deleteFunction,
   TypeDeclaration (..),
   TypedRow,
@@ -76,6 +77,7 @@ import Database.DuckDB.Simple.Function.Internal (
   Function (..),
   FunctionResult,
   ScalarValue,
+  createCollationOn,
   createFunctionOn,
   createFunctionWithStateOn,
  )
@@ -119,6 +121,19 @@ createFunction conn = createFunctionOn (ConnectionTarget conn)
 -- arguments have the rules of 'createFunction'.
 createFunctionWithState :: (Function f) => Connection -> Text -> IO s -> (s -> f) -> IO ()
 createFunctionWithState conn = createFunctionWithStateOn (ConnectionTarget conn)
+
+-- | Register a collation. @COLLATE name@ then compares and sorts text by the
+-- result of the function: two texts are equal when the function gives the same
+-- result for them. The third argument tells whether the collation is
+-- combinable: a combinable collation can follow another collation, as in
+-- @COLLATE nfc.name@. A collation is a scalar function in the schema
+-- @collations@ of the system catalog, so a query can also call it as
+-- @collations.name(text)@.
+--
+-- > createCollation conn "haskell_ci" False Text.toLower
+-- > query_ conn "SELECT 'ABC' COLLATE haskell_ci = 'abc'" -- [Only True]
+createCollation :: Connection -> Text -> Bool -> (Text -> Text) -> IO ()
+createCollation conn = createCollationOn (ConnectionTarget conn)
 
 -- | Register a table function. The function gives the rows of one scan as a
 -- list. The list of names gives the names of the result columns. 'TypedRow' of

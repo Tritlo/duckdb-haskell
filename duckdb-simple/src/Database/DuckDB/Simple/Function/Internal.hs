@@ -26,6 +26,7 @@ module Database.DuckDB.Simple.Function.Internal (
   Function (..),
   createFunctionOn,
   createFunctionWithStateOn,
+  createCollationOn,
   prepareAggregateResultWriter,
 ) where
 
@@ -263,6 +264,26 @@ createFunctionOn target name fn =
         DuckDBV2ScalarFunctionExecCallbackFn
         (DuckDBV2ScalarFunctionExecCallbackFn_Aux (scalarFunctionHandler readArgument fn))
         (c_duckdb_v2_scalar_function_set_exec_callback function)
+    ]
+
+-- | Register a collation on a connection or a loading extension. A collation
+-- is a scalar function from VARCHAR to VARCHAR in the schema @collations@ of
+-- the system catalog. DuckDB compares and sorts the results of the function in
+-- place of the text. A combinable collation can follow another collation, as in
+-- @COLLATE nfc.name@.
+createCollationOn :: RegistrationTarget -> Text -> Bool -> (Text -> Text) -> IO ()
+createCollationOn target name combinable collate =
+  registerScalarFunction target name (Proxy @(Text -> Text)) \readArgument allocate function ->
+    [ install
+        allocate
+        DuckDBV2ScalarFunctionExecCallbackFn
+        (DuckDBV2ScalarFunctionExecCallbackFn_Aux (scalarFunctionHandler readArgument collate))
+        (c_duckdb_v2_scalar_function_set_exec_callback function)
+    , pure (withText "collations" \schema schemaLength -> checked (c_duckdb_v2_scalar_function_set_schema function schema schemaLength))
+    , pure $ when combinable $ withRegistrationFactory target \factory ->
+        bracket (output (c_duckdb_v2_value_create_bool factory 1)) destroyValue \value ->
+          withText "duckdb.collation.combinable" \property propertyLength ->
+            checked (c_duckdb_v2_scalar_function_set_generic_property function property propertyLength value)
     ]
 
 -- | Register a typed function with per-worker state on a connection or extension.

@@ -85,6 +85,7 @@ module Database.DuckDB.Simple.Extension (
   extensionTarget,
   createFunction,
   createFunctionWithState,
+  createCollation,
   registerReplacementScan,
   registerCustomType,
   registerMultiFileFunction,
@@ -117,7 +118,7 @@ import Database.DuckDB.Simple.Copy.Internal (
 import qualified Database.DuckDB.Simple.Copy.Internal as Copy
 import Database.DuckDB.Simple.FromField (Field)
 import Database.DuckDB.Simple.FromRow (FromRow)
-import Database.DuckDB.Simple.Function.Internal (Function, FunctionResult, createFunctionOn, createFunctionWithStateOn)
+import Database.DuckDB.Simple.Function.Internal (Function, FunctionResult, createCollationOn, createFunctionOn, createFunctionWithStateOn)
 import Database.DuckDB.Simple.Logging.Internal (LogEntry)
 import qualified Database.DuckDB.Simple.Logging.Internal as Logging
 import Database.DuckDB.Simple.Native
@@ -171,6 +172,11 @@ createFunction = createFunctionOn . extensionTarget
 -- of 'Database.DuckDB.Simple.Function.createFunctionWithState' apply.
 createFunctionWithState :: (Function f) => Extension -> Text -> IO s -> (s -> f) -> IO ()
 createFunctionWithState = createFunctionWithStateOn . extensionTarget
+
+-- | Register a collation with the loading DuckDB host. The rules of
+-- 'Database.DuckDB.Simple.Function.createCollation' apply.
+createCollation :: Extension -> Text -> Bool -> (Text -> Text) -> IO ()
+createCollation = createCollationOn . extensionTarget
 
 -- | Register a replacement scan with the loading DuckDB host. The scan belongs
 -- to the instance. Each connection of the instance uses it until the instance

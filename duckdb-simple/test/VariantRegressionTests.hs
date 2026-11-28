@@ -240,7 +240,8 @@ tests =
           >>= (@?= [Only (Variant (FieldList [FieldInt8 42, FieldText "two"]))])
         (query_ conn "SELECT {'a': 42::TINYINT}::VARIANT" :: IO [Only Variant]) >>= (@?= [Only (Variant (variantObject [("a", FieldInt8 42)]))])
     , testCase "deep native arrays decode without a library depth limit" $ withConnection ":memory:" \conn ->
-        forM_ [128, 256 :: Int] \depth -> do
+        -- DuckDB 2.1 converts a VARIANT of at most 127 nested levels below its root.
+        forM_ [64, 126 :: Int] \depth -> do
           let expected = Variant (foldr (const (FieldList . pure)) (FieldWord64 7) [1 .. depth])
           (query conn "SELECT (repeat('[', ?) || '7' || repeat(']', ?))::JSON::VARIANT AS payload" (depth, depth) :: IO [Only Variant])
             >>= (@?= [Only expected])

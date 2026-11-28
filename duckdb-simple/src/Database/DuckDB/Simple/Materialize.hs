@@ -63,7 +63,6 @@ import Database.DuckDB.Simple.Native
 import Database.DuckDB.Simple.V2.LogicalRep (logicalTypeToBaseRep, logicalTypeToRep)
 import qualified Database.DuckDB.Simple.VariantCodec as VariantCodec
 import Foreign.C.ConstPtr (ConstPtr (..))
-import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (Storable (..), peekElemOff)
 import GHC.Records (getField)
@@ -143,9 +142,9 @@ readInstanceVariant instance_ vector =
 -- | Create an instance for synchronous metadata work, without background workers.
 createHelperInstance :: DuckDBV2EnvironmentHandle -> IO DuckDBV2InstanceHandle
 createHelperInstance env =
-  withTextArray (map Text.pack ["threads", "async_threads"]) \names ->
-    withTextArray (map Text.pack ["1", "0"]) \values ->
-      output (c_duckdb_v2_instance_create_with_options env (ConstPtr names) (ConstPtr values) 2)
+  withTextArray (map Text.pack ["threads", "async_threads"]) \names namesLengths ->
+    withTextArray (map Text.pack ["1", "0"]) \values valuesLengths ->
+      output (c_duckdb_v2_instance_create_with_options env names namesLengths values valuesLengths 2)
 
 -- | The factory of a read, and its kind. The kind decides how
 -- 'prepareGeometryReader' casts GEOMETRY to BLOB. See
@@ -404,9 +403,9 @@ prepareValueReader readers tree labels dtype vector dataPtr validity = case dtyp
       IntMap.lookup (fromIntegral index) <$> readIORef cache >>= \case
         Just text -> pure text
         Nothing -> do
-          text <- withVectorType vector \logical -> alloca \nameSlot ->
-            bracket (output (c_duckdb_v2_logical_type_get_param logical (fromIntegral index) nameSlot)) destroyValue \value ->
-              output (c_duckdb_v2_value_get_varchar value) >>= readText
+          text <- withVectorType vector \logical ->
+            bracket (logicalTypeParameter logical (fromIntegral index)) destroyValue \value ->
+              outputText (c_duckdb_v2_value_get_varchar value)
           modifyIORef' cache (IntMap.insert (fromIntegral index) text)
           pure text
     -- See Note [Vector memory layouts] in "Database.DuckDB.Simple.Element".
@@ -493,7 +492,9 @@ prepareGeometryReader readFactory vector = do
         forM [0 .. count - 1] readBlob
   blobs <-
     bracket
-      (output (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBlob (ConstPtr nullPtr) (ConstPtr nullPtr) 0))
+      ( output
+          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBlob (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr nullPtr) 0)
+      )
       destroyLogicalType
       \blob -> case readFactory of
         InstanceFactory _ -> withOwnedVector factory blob \target -> do
@@ -537,8 +538,8 @@ enumStorage dataPtr count rowIdx
 -- See Note [Constant stack at safe calls] in "Database.DuckDB.Simple.Native".
 prepareArrayDecoder :: FallbackReaders -> TypeTree -> EnumLabels -> DuckDBV2VectorHandle -> IO (Int -> IO (Array Int FieldValue))
 prepareArrayDecoder readers tree labels vector = do
-  size <- withVectorType vector \logical -> alloca \name ->
-    bracket (output (c_duckdb_v2_logical_type_get_param logical 1 name)) destroyValue (output . c_duckdb_v2_value_get_bigint)
+  size <- withVectorType vector \logical ->
+    bracket (logicalTypeParameter logical 1) destroyValue (output . c_duckdb_v2_value_get_bigint)
   arraySize <- ensureWithinIntRange (Text.pack "array size") (fromIntegral size)
   readChild <- vectorChild vector 0 >>= prepareVectorReaderWith readers (elementTree tree) labels
   pure \rowIdx -> do

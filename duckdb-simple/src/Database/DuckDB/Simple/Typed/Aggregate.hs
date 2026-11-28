@@ -226,7 +226,7 @@ createAggregateOn target name aggregate = do
   where
     columnTypes = rowColumnDeclarations (Proxy @args)
     configure signature factory function = do
-      withIdentifier name (checked . c_duckdb_v2_aggregate_function_set_name function)
+      withText name (\text textLength -> checked (c_duckdb_v2_aggregate_function_set_name function text textLength))
       output (c_duckdb_v2_aggregate_function_get_signature function) >>= configureFunctionSignature factory signature
       checked
         (c_duckdb_v2_aggregate_function_set_property function DuckDBV2FunctionPropertyNullHandling DuckDBV2FunctionPropertyNullHandlingSpecial)

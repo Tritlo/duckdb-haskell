@@ -9,6 +9,7 @@
 module Database.DuckDB.Simple.Callback (
   RegistrationTarget (..),
   withRegistrationFactory,
+  withDataSource,
   targetCastFactory,
   checkTargetThreads,
   checkQueryThreads,
@@ -59,6 +60,13 @@ withRegistrationFactory :: RegistrationTarget -> (DuckDBV2FactoryHandle -> IO a)
 withRegistrationFactory target action = case target of
   ConnectionTarget connection -> withConnectionHandle connection $ \native -> withConnectionFactory native action
   ExtensionTarget _ context -> withContextFactory context action
+
+-- | Create a data source with the factory of a target. A table function or the
+-- COPY FROM side of a copy function scans with it. The function keeps a copy
+-- of the data source, so the action destroys the data source when it returns.
+withDataSource :: RegistrationTarget -> (DuckDBV2DataSourceHandle -> IO a) -> IO a
+withDataSource target action = withRegistrationFactory target \factory ->
+  bracket (output (c_duckdb_v2_data_source_create factory)) (destroy c_duckdb_v2_data_source_destroy) action
 
 -- | The factory for the casts that the library runs in the callbacks of a
 -- target. A connection target gives the factory of its instance. An extension
@@ -251,9 +259,9 @@ thread.
 checkQueryThreads :: IO DuckDBV2ConfigHandle -> IO ()
 checkQueryThreads config = unless rtsSupportsBoundThreads do
   handle <- config
-  threads <- withIdentifier (Text.pack "threads") \key -> alloca \scope ->
+  threads <- withText (Text.pack "threads") \key keyLength -> alloca \scope ->
     bracket
-      (output (\value -> c_duckdb_v2_config_get_option_value handle key value scope))
+      (output (\value -> c_duckdb_v2_config_get_option_value handle key keyLength value scope))
       destroyValue
       (output . c_duckdb_v2_value_get_bigint)
   when (threads > 1) $
@@ -327,12 +335,12 @@ runCallbackAs fallback describe err action = mask \restore -> do
               then pure ()
               else do
                 c_duckdb_v2_error_info_set_code info fallback >>= checkCode
-                withText (Text.pack "Haskell callback failed") $ \message ->
-                  c_duckdb_v2_error_info_set_text info message >>= checkCode
+                withText (Text.pack "Haskell callback failed") $ \message messageLength ->
+                  c_duckdb_v2_error_info_set_text info message messageLength >>= checkCode
                 let (code, text) = describe failure
                 when (code /= fallback) $ c_duckdb_v2_error_info_set_code info code >>= checkCode
-                withText text $ \message ->
-                  c_duckdb_v2_error_info_set_text info message >>= checkCode
+                withText text $ \message messageLength ->
+                  c_duckdb_v2_error_info_set_text info message messageLength >>= checkCode
 
 {- Note [Errors that leave a callback]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

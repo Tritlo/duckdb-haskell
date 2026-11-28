@@ -244,6 +244,6 @@ replacementScanCallback :: ([Text] -> IO (Maybe Replacement)) -> ContextCallback
 replacementScanCallback replace info _ = do
   parts <- bracket (output (c_duckdb_v2_replacement_scan_get_name info)) (destroy c_duckdb_v2_qname_destroy) \name -> do
     count <- output (c_duckdb_v2_qname_get_part_count name)
-    forM [0 .. fromIntegral count - 1 :: Int] \index -> output (c_duckdb_v2_qname_get_part name (fromIntegral index)) >>= readIdentifier
+    forM [0 .. fromIntegral count - 1 :: Int] \index -> outputText (c_duckdb_v2_qname_get_part name (fromIntegral index))
   replace parts >>= mapM_ \case
-    ReplaceWithQuery sql -> withText sql (checked . c_duckdb_v2_replacement_scan_set_subquery info)
+    ReplaceWithQuery sql -> withText sql (\text textLength -> checked (c_duckdb_v2_replacement_scan_set_subquery info text textLength))

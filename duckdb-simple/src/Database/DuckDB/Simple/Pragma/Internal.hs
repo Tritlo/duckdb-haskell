@@ -88,7 +88,7 @@ pragmaArguments scope casts name info context = withContextFactory context \cont
     checked (c_duckdb_v2_function_bind_get_arg_count info counts (advancePtr counts 1) (advancePtr counts 2) (advancePtr counts 3))
     sum <$> peekArray 4 counts
   fields <- forM (indices count) \index -> do
-    argument <- output (c_duckdb_v2_function_bind_get_arg_name info index) >>= readIdentifier
+    argument <- outputText (c_duckdb_v2_function_bind_get_arg_name info index)
     readBoundField scope factory info argument index
   converted <- runConversion (parseRow fromRow fields)
   case converted of

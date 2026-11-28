@@ -215,8 +215,8 @@ registerMacroFunction :: Extension -> Text -> MacroFunctionType -> [FunctionPara
 registerMacroFunction extension@(Extension _ context) name kind parameters body =
   withContextFactory context \factory ->
     registerMacroFunctionWith (extensionTarget extension) kind \function -> do
-      withIdentifier name (checked . c_duckdb_v2_macro_function_set_name function)
-      withText body (checked . c_duckdb_v2_macro_function_set_body function)
+      withText name (\text textLength -> checked (c_duckdb_v2_macro_function_set_name function text textLength))
+      withText body (\text textLength -> checked (c_duckdb_v2_macro_function_set_body function text textLength))
       signature <- output (c_duckdb_v2_macro_function_get_signature function)
       configureFunctionSignature factory (FunctionSignature parameters Nothing) signature
 

@@ -63,11 +63,11 @@ registerCustomOptionOn target option = do
   registerCustomOptionWith
     target
     ( \handle -> withRegistrationFactory target \factory -> do
-        withIdentifier (customOptionName option) $ checked . c_duckdb_v2_custom_option_set_name handle
+        withText (customOptionName option) \text textLength -> checked (c_duckdb_v2_custom_option_set_name handle text textLength)
         withTypeDeclaration factory (customOptionType option) $ checked . c_duckdb_v2_custom_option_set_type handle
         forM_ (customOptionDefault option) \(DefaultValue make) ->
           bracket (make factory) destroyValue \native -> checked (c_duckdb_v2_custom_option_set_default_value handle native)
-        withText (customOptionDescription option) $ checked . c_duckdb_v2_custom_option_set_description handle
+        withText (customOptionDescription option) \text textLength -> checked (c_duckdb_v2_custom_option_set_description handle text textLength)
         mapM_
           ( \scope ->
               checked

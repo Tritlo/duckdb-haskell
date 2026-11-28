@@ -25,7 +25,6 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
-import qualified Data.Text.Foreign as TextForeign
 import Database.DuckDB.Simple.FromField (FieldValue (..))
 import Database.DuckDB.Simple.LogicalRep (LogicalTypeRep (..), StructField (..), StructValue (..))
 import Database.DuckDB.Simple.Native
@@ -281,7 +280,10 @@ withObjectChildren state@VariantState{variantConnection = connection} keys list 
   | otherwise =
       withConnectionFactory connection \factory ->
         bracket
-          (acquireItems destroyValue [withText key (output . c_duckdb_v2_value_create_varchar factory) | key <- keys])
+          ( acquireItems
+              destroyValue
+              [withText key (\text textLength -> output (c_duckdb_v2_value_create_varchar factory text textLength)) | key <- keys]
+          )
           (releaseItems destroyValue)
           \keyValues -> do
             statement <- extractionStatement state (length keys)
@@ -335,7 +337,10 @@ castType VariantState{variantConnection = connection, variantTypes = castTypes} 
   Map.lookup target <$> readIORef castTypes >>= \case
     Just cached -> pure cached
     Nothing -> mask_ do
-      created <- withText target (\text -> factoryOutput connection (\factory -> c_duckdb_v2_factory_create_type_from_text factory text))
+      created <-
+        withText
+          target
+          (\text textLength -> factoryOutput connection (\factory -> c_duckdb_v2_factory_create_type_from_text factory text textLength))
       modifyIORef' castTypes (Map.insert target created)
       pure created
 
@@ -385,8 +390,8 @@ extractionStatement VariantState{variantConnection = connection, variantExtracti
 -- the iterator destroy fails. Call this function under 'mask_'.
 parseKept :: DuckDBV2ConnectionHandle -> Text -> (DuckDBV2SqlStatementHandle -> IO a) -> IO a
 parseKept connection sql keep =
-  TextForeign.withCString sql \source ->
-    bracket (output (c_duckdb_v2_parse_sql connection (ConstPtr source) 0)) (destroy c_duckdb_v2_statement_iterator_destroy) \iterator -> do
+  withText sql \source sourceLength ->
+    bracket (output (c_duckdb_v2_parse_sql connection source sourceLength 0)) (destroy c_duckdb_v2_statement_iterator_destroy) \iterator -> do
       statement <- output (c_duckdb_v2_statement_iterator_next iterator)
       keep statement
 
@@ -400,7 +405,7 @@ queryMetadata plainVector state values = withVariantList state values \list -> d
   statement <- metadataStatement state
   with list \items ->
     withResultVector
-      (output (c_duckdb_v2_prepared_statement_execute statement (ConstPtr nullPtr) (ConstPtr items) 1))
+      (output (c_duckdb_v2_prepared_statement_execute statement (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr items) 1))
       \vector ->
         plainVector (variantCasts state) vector >>= maybe (codecError "metadata query returned an unexpected value") pure . metadataNodes
 
@@ -438,7 +443,9 @@ withStatementValue
 withStatementValue connection statement parameters action =
   withArray parameters \items ->
     withResultVector
-      (output (c_duckdb_v2_statement_execute connection statement (ConstPtr nullPtr) (ConstPtr items) (fromIntegral (length parameters))))
+      ( output
+          (c_duckdb_v2_statement_execute connection statement (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr items) (fromIntegral (length parameters)))
+      )
       \vector -> bracket (output (c_duckdb_v2_vector_get_value vector 0)) destroyValue action
 
 -- | Borrow the first result vector while its result and chunk stay alive.

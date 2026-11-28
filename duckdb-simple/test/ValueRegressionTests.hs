@@ -362,7 +362,7 @@ valueRegressionTests =
           , ("DECIMAL(18,3)", "123456789012345.678", Nothing)
           , ("DECIMAL(38,10)", "1234567890123456789012345678.0123456789", Nothing)
           , ("VARCHAR", "'text'", Nothing)
-          , ("VARCHAR COLLATE NOCASE", "'Text'", Nothing)
+          , ("VARCHAR COLLATE NOCASE", "'Text'", Just "VARCHAR")
           , ("JSON", "'{\"a\": 1}'", Just "VARCHAR")
           , ("BLOB", "'\\x00\\xFF'::BLOB", Nothing)
           , ("UUID", "'00112233-4455-6677-8899-aabbccddeeff'", Nothing)
@@ -1970,8 +1970,11 @@ valueRegressionTests =
             bracket (logicalTypeFromRep factory logical) destroyLogicalType \handle -> do
               logicalTypeToRep factory handle >>= (@?= logical)
               -- The type is the type that DuckDB gives for the type text.
-              bracket (R.withText text (R.output . c_duckdb_v2_factory_create_type_from_text factory)) destroyLogicalType \parsed ->
-                R.output (c_duckdb_v2_logical_type_is_equal handle parsed) >>= (@?= 1)
+              bracket
+                (R.withText text (\chars count -> R.output (c_duckdb_v2_factory_create_type_from_text factory chars count)))
+                destroyLogicalType
+                \parsed ->
+                  R.output (c_duckdb_v2_logical_type_is_equal handle parsed) >>= (@?= 1)
     , testCase "aliases equal to their type id names retain native type identity" $ withConnection ":memory:" \conn ->
         withConnectionHandle conn \native -> withConnectionFactory native \factory -> do
           let integer = LogicalTypeScalar LogicalTypeIdInteger
@@ -2031,10 +2034,13 @@ valueRegressionTests =
             , keywordStruct
             ]
             \text ->
-              bracket (R.withText text (R.output . c_duckdb_v2_factory_create_type_from_text factory)) destroyLogicalType \logical -> do
-                expected <- nativeTypeText logical
-                rep <- logicalTypeToRep factory logical
-                assertEqual (Text.unpack (Text.take 80 text)) expected (logicalTypeSQL rep)
+              bracket
+                (R.withText text (\chars count -> R.output (c_duckdb_v2_factory_create_type_from_text factory chars count)))
+                destroyLogicalType
+                \logical -> do
+                  expected <- nativeTypeText logical
+                  rep <- logicalTypeToRep factory logical
+                  assertEqual (Text.unpack (Text.take 80 text)) expected (logicalTypeSQL rep)
         -- A read error names the column type. Under VARIANT it names the type of
         -- the stored value, in the same text.
         assertIncompatible conn "1.5::DECIMAL(18,3)" () "DECIMAL(18,3)" (Proxy @Text) "Text"

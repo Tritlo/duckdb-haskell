@@ -3,6 +3,23 @@
 See [MIGRATION.md](https://github.com/Tritlo/duckdb-haskell/blob/main/MIGRATION.md)
 for the upgrade instructions.
 
+## 1.1.0.0
+
+- Use DuckDB 2.1.0 and `duckdb-ffi` 2.1.0.x. Rebuild loadable extensions for
+  this native release.
+- The native string helpers of `Database.DuckDB.Simple.V2.Registration` take
+  and give a pointer and a byte length, as the V2 API now does: `withText`
+  lends a `ConstPtr CChar` and a `DuckDBIdx`, `readText` copies them, and
+  `outputText` reads a text output. `withIdentifier` and `readIdentifier` are
+  removed, because DuckDB removed the identifier type. Use `withText` and
+  `outputText`.
+- The scan callbacks of `TableCallbacks` and `CopyFromCallbacks` keep their
+  field names. Their info handles are the data source handles of DuckDB 2.1,
+  for example `DuckDBV2DataSourceExecInfoHandle`, and their accessors are
+  `c_duckdb_v2_data_source_*`. The library registers them on a data source.
+- `logicalTypeSQL` gives a collated VARCHAR as DuckDB 2.1 does, for example
+  `VARCHAR('nocase')`, and quotes the four new keywords of DuckDB 2.1.
+
 ## 1.0.1.0
 
 - Read and bind SQL `TYPE` values as `LogicalTypeRep`. This includes the

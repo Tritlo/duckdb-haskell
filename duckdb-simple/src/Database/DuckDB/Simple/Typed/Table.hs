@@ -113,13 +113,13 @@ createTableFunctionOn target name columns function = do
   casts <- targetCastFactory target
   let signature = positionalSignature parameterTypes Nothing
       configure factory tableFunction = do
-        withIdentifier name (checked . c_duckdb_v2_table_function_set_name tableFunction)
+        withText name (\text textLength -> checked (c_duckdb_v2_table_function_set_name tableFunction text textLength))
         output (c_duckdb_v2_table_function_get_signature tableFunction) >>= configureFunctionSignature factory signature
       bind input result context = withTypeScope \scope -> withContextFactory context \factory -> do
         params <- readArguments scope name (length parameterTypes) (callbackReadFactory casts factory) input
         forM_ (zip columns columnTypes) \(column, dtype) ->
           withTypeDeclaration factory dtype \logical ->
-            withIdentifier column \identifier -> checked (c_duckdb_v2_table_function_bind_add_result_column result identifier logical)
+            withText column \identifier identifierLength -> checked (c_duckdb_v2_table_function_bind_add_result_column result identifier identifierLength logical)
         transferCallbackState (attachOpaque (c_duckdb_v2_function_bind_set_bind_data input)) (function params)
   withRegistrationFactory target \factory ->
     registerTableFunctionWith
@@ -130,16 +130,16 @@ createTableFunctionOn target name columns function = do
     count = Text.pack . show . length
     columnDeclarations = rowColumnDeclarations (Proxy @row)
     initialize info _ = do
-      scan <- readCallbackState (c_duckdb_v2_table_function_init_global_get_bind_data info)
+      scan <- readCallbackState (c_duckdb_v2_data_source_init_global_get_bind_data info)
       remaining <- scan >>= newMVar :: IO (MVar [row])
-      transferCallbackState (attachOpaque (c_duckdb_v2_table_function_init_global_set_global_state info)) remaining
+      transferCallbackState (attachOpaque (c_duckdb_v2_data_source_init_global_set_global_state info)) remaining
     execute info context = withContextFactory context \factory -> do
-      remaining <- readCallbackState (c_duckdb_v2_table_function_exec_get_global_state info) :: IO (MVar [row])
-      chunk <- output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+      remaining <- readCallbackState (c_duckdb_v2_data_source_exec_get_global_state info) :: IO (MVar [row])
+      chunk <- output (c_duckdb_v2_data_source_exec_get_output_chunk info)
       -- The declared column of each vector. See Note [Row lists of typed scans].
-      requested <- output (c_duckdb_v2_table_function_exec_get_column_count info)
+      requested <- output (c_duckdb_v2_data_source_exec_get_column_count info)
       selected <- forM (takeWhile (< requested) [0 ..]) \index ->
-        fromIntegral <$> output (c_duckdb_v2_table_function_exec_get_column_index info index)
+        fromIntegral <$> output (c_duckdb_v2_data_source_exec_get_column_index info index)
       -- The lock gives each row to one call only. See
       -- Note [Row lists of typed scans].
       modifyMVar_ remaining (writeRows factory chunk selected)

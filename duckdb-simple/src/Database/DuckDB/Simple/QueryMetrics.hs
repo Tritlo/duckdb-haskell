@@ -39,8 +39,8 @@ enableProfiling :: Connection -> Bool -> IO ()
 enableProfiling connection enabled = withConnectionHandle connection \native -> do
   when enabled do
     config <- output (c_duckdb_v2_connection_get_config native)
-    withIdentifier "enable_profiling" \name -> withText "no_output" \value ->
-      checked (c_duckdb_v2_config_set_option_text config name value DuckDBV2SettingScopeDefault)
+    withText "enable_profiling" \name nameLength -> withText "no_output" \value valueLength ->
+      checked (c_duckdb_v2_config_set_option_text config name nameLength value valueLength DuckDBV2SettingScopeDefault)
   checked (c_duckdb_v2_connection_enable_profiling native (if enabled then 1 else 0))
 
 -- | Copy the profile of the last completed query. Drain or close any active
@@ -56,10 +56,10 @@ queryMetrics connection = withConnectionHandle connection \native ->
   where
     unexpectedVariant = rejectRows (throwInternalError "query metrics must be numeric")
     copyNode readValue node = do
-      name <- output (c_duckdb_v2_query_metrics_node_get_name node) >>= readText
+      name <- outputText (c_duckdb_v2_query_metrics_node_get_name node)
       metricCount <- output (c_duckdb_v2_query_metrics_node_get_metric_count node)
       metrics <- forM (indices metricCount) \index -> do
-        key <- output (c_duckdb_v2_query_metrics_node_get_metric_name node index) >>= readText
+        key <- outputText (c_duckdb_v2_query_metrics_node_get_metric_name node index)
         value <- bracket (output (c_duckdb_v2_query_metrics_node_get_metric_value node index)) (destroy c_duckdb_v2_value_destroy) readValue
         pure (key, value)
       childCount <- output (c_duckdb_v2_query_metrics_node_get_child_count node)

@@ -123,8 +123,8 @@ setConfigOption conn scope name value = do
   checkOptionName name
   withConnectionHandle conn \handle -> do
     config <- output (c_duckdb_v2_connection_get_config handle)
-    withIdentifier name \key -> withText value \setting ->
-      checked (c_duckdb_v2_config_set_option_text config key setting (settingScopeToNative scope))
+    withText name \key keyLength -> withText value \setting settingLength ->
+      checked (c_duckdb_v2_config_set_option_text config key keyLength setting settingLength (settingScopeToNative scope))
 
 -- | Read a typed option value during one action. The action borrows the value.
 withConfigOptionValue :: Connection -> Text -> (DuckDBV2ValueHandle -> SettingScope -> IO a) -> IO a
@@ -158,8 +158,8 @@ getConfigDefaultValue conn name = do
   withConnectionHandle conn \handle -> do
     config <- output (c_duckdb_v2_connection_get_config handle)
     casts <- instanceCastFactory (connectionInstance conn)
-    withIdentifier name \key ->
-      bracket (output (c_duckdb_v2_config_get_option_by_name config key)) (destroy c_duckdb_v2_option_destroy) \option ->
+    withText name \key keyLength ->
+      bracket (output (c_duckdb_v2_config_get_option_by_name config key keyLength)) (destroy c_duckdb_v2_option_destroy) \option ->
         bracket
           (output (c_duckdb_v2_option_get_default_value option))
           (destroy c_duckdb_v2_value_destroy)
@@ -173,7 +173,7 @@ setConfigValue conn scope name value = do
     config <- output (c_duckdb_v2_connection_get_config handle)
     withConnectionFactory handle \factory ->
       bracket (toDuckValue factory value) (destroy c_duckdb_v2_value_destroy) \native ->
-        withIdentifier name \key -> checked (c_duckdb_v2_config_set_option_value config key native (settingScopeToNative scope))
+        withText name \key keyLength -> checked (c_duckdb_v2_config_set_option_value config key keyLength native (settingScopeToNative scope))
 
 -- | Reject an option name that contains NUL, before a native call. Each
 -- function of this module that takes an option name calls it first.
@@ -191,8 +191,8 @@ copyOptions config copy = do
 copyFlag :: DuckDBV2OptionHandle -> IO ConfigFlag
 copyFlag handle =
   ConfigFlag
-    <$> (output (c_duckdb_v2_option_get_name handle) >>= readIdentifier)
-    <*> (output (c_duckdb_v2_option_get_description handle) >>= readText)
+    <$> (outputText (c_duckdb_v2_option_get_name handle))
+    <*> (outputText (c_duckdb_v2_option_get_description handle))
 
 -- | Copy a descriptor while its native strings are alive.
 copyOption :: DuckDBV2ConfigHandle -> DuckDBV2OptionHandle -> IO ConfigOption
@@ -206,7 +206,7 @@ copyOption config handle = do
       (\candidate -> (/= 0) <$> output (c_duckdb_v2_option_supports_scope handle (settingScopeToNative candidate)))
       [SettingScopeGlobal, SettingScopeSession]
   count <- output (c_duckdb_v2_option_get_alias_count handle)
-  aliases <- forM (indices count) \index -> output (c_duckdb_v2_option_get_alias handle index) >>= readIdentifier
+  aliases <- forM (indices count) \index -> outputText (c_duckdb_v2_option_get_alias handle index)
   pure (ConfigOption name description setting defaultSetting scope scopes aliases)
 
 -- | Copy the text of a value, or 'Nothing' for a NULL value.
@@ -217,8 +217,8 @@ nullableText value = do
 
 -- | Release each owned option value after its action.
 withOptionValue :: DuckDBV2ConfigHandle -> Text -> (DuckDBV2ValueHandle -> SettingScope -> IO a) -> IO a
-withOptionValue config name action = withIdentifier name \key -> alloca \scope ->
+withOptionValue config name action = withText name \key keyLength -> alloca \scope ->
   bracket
-    (output (\value -> c_duckdb_v2_config_get_option_value config key value scope))
+    (output (\value -> c_duckdb_v2_config_get_option_value config key keyLength value scope))
     (destroy c_duckdb_v2_value_destroy)
     \value -> peek scope >>= settingScopeFromNative >>= action value

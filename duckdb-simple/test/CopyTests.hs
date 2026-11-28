@@ -95,7 +95,7 @@ testCopyTo = withDirectory \directory -> withConnection ":memory:" \connection -
       batchSize info _ = mark "batch size" >> R.checked (c_duckdb_v2_copy_to_batch_size_set_target info 1024)
       initialize info _ = do
         mark "init"
-        path <- R.output (c_duckdb_v2_copy_to_init_get_file_path info) >>= R.readText
+        path <- R.outputText (c_duckdb_v2_copy_to_init_get_file_path info)
         writeFile (Text.unpack path) ""
         R.setCallbackState (c_duckdb_v2_copy_to_init_set_init_data info) total
       batch info _ = do
@@ -328,24 +328,24 @@ testCopyFrom = withConnection ":memory:" \connection -> do
         R.checked (c_duckdb_v2_copy_from_bind_set_cardinality info 3 1)
       initializeGlobal info _ = do
         mark "global"
-        start <- R.getCallbackState (c_duckdb_v2_copy_from_init_global_get_bind_data info)
+        start <- R.getCallbackState (c_duckdb_v2_data_source_init_global_get_bind_data info)
         state <- newIORef (Just (start :: Int64))
-        R.setCallbackState (c_duckdb_v2_copy_from_init_global_set_global_state info) state
-        R.checked (c_duckdb_v2_copy_from_init_global_set_max_threads info 1)
+        R.setCallbackState (c_duckdb_v2_data_source_init_global_set_global_state info) state
+        R.checked (c_duckdb_v2_data_source_init_global_set_max_threads info 1)
       initializeLocal info _ = do
         mark "local"
-        R.setCallbackState (c_duckdb_v2_copy_from_init_local_set_local_state info) ()
+        R.setCallbackState (c_duckdb_v2_data_source_init_local_set_local_state info) ()
       executeRows info _ = do
         mark "exec"
-        () <- R.getCallbackState (c_duckdb_v2_copy_from_exec_get_local_state info)
-        state <- R.getCallbackState (c_duckdb_v2_copy_from_exec_get_global_state info) :: IO (IORef (Maybe Int64))
+        () <- R.getCallbackState (c_duckdb_v2_data_source_exec_get_local_state info)
+        state <- R.getCallbackState (c_duckdb_v2_data_source_exec_get_global_state info) :: IO (IORef (Maybe Int64))
         start <- atomicModifyIORef' state (\value -> (Nothing, value))
-        chunk <- R.output (c_duckdb_v2_copy_from_exec_get_output_chunk info)
+        chunk <- R.output (c_duckdb_v2_data_source_exec_get_output_chunk info)
         vector <- R.output (c_duckdb_v2_data_chunk_get_vector chunk 0)
         writeIntegers vector (maybe [] (\first -> [first .. first + 2]) start)
       -- DuckDB calls this only to display progress, so the test checks
       -- registration and does not require a call.
-      progress info _ = R.checked (c_duckdb_v2_copy_from_progress_set_progress info 0.5)
+      progress info _ = R.checked (c_duckdb_v2_data_source_progress_set_progress info 0.5)
       callbacks =
         (V2Copy.copyFromCallbacks bind executeRows)
           { V2Copy.copyFromInitGlobalCallback = Just initializeGlobal
@@ -410,31 +410,34 @@ registerSingleFileReader connection = do
   pure calls
   where
     bind input result context = do
-      path <- bracket (R.output (c_duckdb_v2_function_bind_get_arg_value input 0)) (R.destroy c_duckdb_v2_value_destroy) \value -> R.output (c_duckdb_v2_value_get_varchar value) >>= R.readText
+      path <- bracket (R.output (c_duckdb_v2_function_bind_get_arg_value input 0)) (R.destroy c_duckdb_v2_value_destroy) \value -> R.outputText (c_duckdb_v2_value_get_varchar value)
       value <- read <$> readFile (Text.unpack path) :: IO Int64
       R.setCallbackState (c_duckdb_v2_function_bind_set_bind_data input) value
       bracket
-        ( R.output (c_duckdb_v2_context_get_factory context) >>= \factory -> R.withText "BIGINT" (R.output . c_duckdb_v2_factory_create_type_from_text factory)
+        ( R.output (c_duckdb_v2_context_get_factory context) >>= \factory -> R.withText "BIGINT" (\text textLength -> R.output (c_duckdb_v2_factory_create_type_from_text factory text textLength))
         )
         (R.destroy c_duckdb_v2_logical_type_destroy)
         \dtype ->
-          R.withIdentifier "value" \name -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name dtype)
+          R.withText "value" \name nameLength -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name nameLength dtype)
     getBindInfo calls info context = do
       modifyIORef' calls (+ 1)
       value <- R.getCallbackState (c_duckdb_v2_table_function_get_bind_info_get_bind_data info) :: IO Int64
       factory <- R.output (c_duckdb_v2_context_get_factory context)
-      bracket (R.withText "value" (R.output . c_duckdb_v2_value_create_varchar factory)) (R.destroy c_duckdb_v2_value_destroy) $ \identifier ->
-        R.checked (c_duckdb_v2_table_function_get_bind_info_set_column_identifier info 0 (ConstPtr nullPtr) 0 identifier)
+      bracket
+        (R.withText "value" (\text textLength -> R.output (c_duckdb_v2_value_create_varchar factory text textLength)))
+        (R.destroy c_duckdb_v2_value_destroy)
+        $ \identifier ->
+          R.checked (c_duckdb_v2_table_function_get_bind_info_set_column_identifier info 0 (ConstPtr nullPtr) 0 identifier)
       bracket (R.output (c_duckdb_v2_value_create_bigint factory value)) (R.destroy c_duckdb_v2_value_destroy) $ \native ->
-        R.withText "fixture_value" $ \(ConstPtr key) -> R.checked (c_duckdb_v2_table_function_get_bind_info_set_option info key native)
+        R.withText "fixture_value" $ \key keyLength -> R.checked (c_duckdb_v2_table_function_get_bind_info_set_option info key keyLength native)
     initialize info _ = do
-      value <- R.getCallbackState (c_duckdb_v2_table_function_init_global_get_bind_data info)
+      value <- R.getCallbackState (c_duckdb_v2_data_source_init_global_get_bind_data info)
       state <- newIORef (Just (value :: Int64))
-      R.setCallbackState (c_duckdb_v2_table_function_init_global_set_global_state info) state
+      R.setCallbackState (c_duckdb_v2_data_source_init_global_set_global_state info) state
     executeRows info _ = do
-      state <- R.getCallbackState (c_duckdb_v2_table_function_exec_get_global_state info) :: IO (IORef (Maybe Int64))
+      state <- R.getCallbackState (c_duckdb_v2_data_source_exec_get_global_state info) :: IO (IORef (Maybe Int64))
       value <- atomicModifyIORef' state (\previous -> (Nothing, previous))
-      chunk <- R.output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+      chunk <- R.output (c_duckdb_v2_data_source_exec_get_output_chunk info)
       vector <- R.output (c_duckdb_v2_data_chunk_get_vector chunk 0)
       writeIntegers vector (maybe [] pure value)
 

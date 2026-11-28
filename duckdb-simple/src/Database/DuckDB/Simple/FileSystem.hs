@@ -34,9 +34,9 @@ import qualified Data.Text as Text
 import Database.DuckDB.Simple.Callback (runCallback)
 import Database.DuckDB.Simple.Internal (Connection, withConnectionHandle)
 import Database.DuckDB.Simple.Native
-import Foreign.C.ConstPtr (ConstPtr (..), unConstPtr)
+import Foreign.C.ConstPtr (ConstPtr (..))
+import Foreign.C.Types (CChar)
 import Foreign.Ptr (castPtr, freeHaskellFunPtr, nullPtr)
-import Foreign.Storable (peek)
 import HsBindgen.Runtime.Support.FunPtr (toFunPtr)
 
 -- | An open file. 'withFileHandle' gives it to one action. Do not use it after that action returns.
@@ -50,8 +50,8 @@ withFileHandle conn path flags action
       fs <- output (c_duckdb_v2_connection_get_file_system handle)
       bracket (output (c_duckdb_v2_file_open_options_create fs)) (destroy c_duckdb_v2_file_open_options_destroy) \options -> do
         mapM_ (checked . c_duckdb_v2_file_open_options_set_flag options . fileFlagToNative) flags
-        withText (Text.pack path) \name ->
-          bracket (output (c_duckdb_v2_file_system_open fs name options)) (destroy c_duckdb_v2_file_destroy) (action . FileHandle)
+        withText (Text.pack path) \name nameLength ->
+          bracket (output (c_duckdb_v2_file_system_open fs name nameLength options)) (destroy c_duckdb_v2_file_destroy) (action . FileHandle)
 
 -- | Read up to the requested byte count and advance the file position. The
 -- buffer and the size that the native call gets come from one value. A count
@@ -121,62 +121,62 @@ fileHandleSync (FileHandle handle) = checked (c_duckdb_v2_file_sync handle)
 
 -- | Test whether a file exists in DuckDB's file system. A directory gives 'False'.
 pathExists :: Connection -> FilePath -> IO Bool
-pathExists conn path = withPath conn path \fs name ->
-  (/= 0) <$> output (c_duckdb_v2_file_system_path_exists fs name)
+pathExists conn path = withPath conn path \fs name nameLength ->
+  (/= 0) <$> output (c_duckdb_v2_file_system_path_exists fs name nameLength)
 
 -- | Test whether DuckDB routes a path to a remote file system.
 pathIsRemote :: Connection -> FilePath -> IO Bool
-pathIsRemote conn path = withPath conn path \fs name ->
-  (/= 0) <$> output (c_duckdb_v2_file_system_path_is_remote fs name)
+pathIsRemote conn path = withPath conn path \fs name nameLength ->
+  (/= 0) <$> output (c_duckdb_v2_file_system_path_is_remote fs name nameLength)
 
 -- | Expand a path with DuckDB's file-system rules.
 expandPath :: Connection -> FilePath -> IO FilePath
-expandPath conn path = withPath conn path \fs name -> do
+expandPath conn path = withPath conn path \fs name nameLength -> do
   pieces <- newIORef []
   bracket
     ( toFunPtr
         ( DuckDBV2TextSinkFn_Aux
-            ( \text _ err -> runCallback err do
-                value <- peek (unConstPtr text) >>= readText
+            ( \text textLength _ err -> runCallback err do
+                value <- readText text textLength
                 modifyIORef' pieces (value :)
             )
         )
     )
     freeHaskellFunPtr
-    \callback -> checked (c_duckdb_v2_file_system_path_expand fs name (DuckDBV2TextSinkFn callback) nullPtr)
+    \callback -> checked (c_duckdb_v2_file_system_path_expand fs name nameLength (DuckDBV2TextSinkFn callback) nullPtr)
   Text.unpack . Text.concat . reverse <$> readIORef pieces
 
 -- | Collect glob matches in the order supplied by DuckDB.
 globPaths :: Connection -> FilePath -> IO [FilePath]
-globPaths conn pattern_ = withPath conn pattern_ \fs name -> do
+globPaths conn pattern_ = withPath conn pattern_ \fs name nameLength -> do
   paths <- newIORef []
   bracket
     ( toFunPtr
         ( DuckDBV2FileSystemPathGlobCallbackFn_Aux
-            ( \path _ err -> runCallback err do
-                value <- peek (unConstPtr path) >>= readText
+            ( \path pathLength _ err -> runCallback err do
+                value <- readText path pathLength
                 modifyIORef' paths (Text.unpack value :)
             )
         )
     )
     freeHaskellFunPtr
-    \callback -> checked (c_duckdb_v2_file_system_path_glob fs name (DuckDBV2FileSystemPathGlobCallbackFn callback) nullPtr)
+    \callback -> checked (c_duckdb_v2_file_system_path_glob fs name nameLength (DuckDBV2FileSystemPathGlobCallbackFn callback) nullPtr)
   reverse <$> readIORef paths
 
 -- | Move a path through DuckDB's file system.
 movePath :: Connection -> FilePath -> FilePath -> IO ()
 movePath conn source target
   | '\0' `elem` target = throwInvalidArgument "file path contains NUL"
-  | otherwise = withPath conn source \fs name -> withText (Text.pack target) \destination ->
-      checked (c_duckdb_v2_file_system_path_move fs name destination)
+  | otherwise = withPath conn source \fs name nameLength -> withText (Text.pack target) \destination destinationLength ->
+      checked (c_duckdb_v2_file_system_path_move fs name nameLength destination destinationLength)
 
 -- | Remove a file. Return whether DuckDB removed it.
 removePath :: Connection -> FilePath -> IO Bool
-removePath conn path = withPath conn path \fs name ->
-  (/= 0) <$> output (c_duckdb_v2_file_system_path_remove fs name)
+removePath conn path = withPath conn path \fs name nameLength ->
+  (/= 0) <$> output (c_duckdb_v2_file_system_path_remove fs name nameLength)
 
 -- | Borrow the connection's file system and a checked path.
-withPath :: Connection -> FilePath -> (DuckDBV2FileSystemHandle -> ConstPtr DuckDBV2Str -> IO a) -> IO a
+withPath :: Connection -> FilePath -> (DuckDBV2FileSystemHandle -> ConstPtr CChar -> DuckDBIdx -> IO a) -> IO a
 withPath conn path action
   | '\0' `elem` path = throwInvalidArgument "file path contains NUL"
   | otherwise = withConnectionHandle conn \handle -> do

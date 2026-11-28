@@ -33,8 +33,6 @@ import Database.DuckDB.Simple.Materialize (
 import Database.DuckDB.Simple.Ok (Ok (..))
 import Database.DuckDB.Simple.TypeScope (TypeScope, closeTypeScope, newTypeScope, scopedTypeRep)
 import Database.DuckDB.Simple.V2.LogicalRep (logicalTypeToRep)
-import Foreign.Marshal.Alloc (alloca)
-import Foreign.Storable (peek)
 
 -- | Fold rows from a statement owned by the enclosing @withStatement@.
 foldStatementWith :: ResultMode -> RowParser row -> Statement -> a -> (a -> row -> IO a) -> IO a
@@ -267,9 +265,8 @@ collectResultColumns :: TypeScope -> IO DuckDBV2FactoryHandle -> DuckDBV2ResultH
 collectResultColumns types acquireFactory result =
   bracket (output (c_duckdb_v2_result_get_schema result)) (destroy c_duckdb_v2_schema_destroy) \schema -> do
     count <- fromIntegral <$> output (c_duckdb_v2_schema_get_count schema)
-    forM [0 .. count - 1] \idx -> alloca \name -> do
-      borrowed <- output (c_duckdb_v2_schema_get_field schema (fromIntegral idx) name)
-      columnName <- peek name >>= readIdentifier
+    forM [0 .. count - 1] \idx -> do
+      (borrowed, columnName) <- withTextOutput \name nameLength -> output (c_duckdb_v2_schema_get_field schema (fromIntegral idx) name nameLength)
       -- The result scope owns the copied type. The schema closes after this loop.
       columnType <- scopedTypeRep types acquireFactory (output (c_duckdb_v2_logical_type_copy borrowed))
       StatementStreamColumn idx columnName columnType <$> newIORef Nothing <*> newIORef IntMap.empty

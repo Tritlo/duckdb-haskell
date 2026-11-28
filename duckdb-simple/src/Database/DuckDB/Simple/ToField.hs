@@ -104,7 +104,7 @@ import Database.DuckDB.Simple.V2.LogicalRep (
  )
 import Database.DuckDB.Simple.Variant (Variant (..))
 import Foreign.C.ConstPtr (ConstPtr (..))
-import Foreign.C.Types (CDouble (..), CFloat (..))
+import Foreign.C.Types (CChar, CDouble (..), CFloat (..))
 import Foreign.Marshal (fromBool)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Marshal.Array (withArray)
@@ -1246,13 +1246,13 @@ floatDuckValue :: DuckDBV2FactoryHandle -> Float -> IO DuckDBV2ValueHandle
 floatDuckValue factory value = output (c_duckdb_v2_value_create_float factory (CFloat value))
 
 textDuckValue :: DuckDBV2FactoryHandle -> Text -> IO DuckDBV2ValueHandle
-textDuckValue factory value = withText value (\text -> output (c_duckdb_v2_value_create_varchar factory text))
+textDuckValue factory value = withText value (\text textLength -> output (c_duckdb_v2_value_create_varchar factory text textLength))
 
 stringDuckValue :: DuckDBV2FactoryHandle -> String -> IO DuckDBV2ValueHandle
 stringDuckValue factory = textDuckValue factory . Text.pack
 
 blobDuckValue :: DuckDBV2FactoryHandle -> BS.ByteString -> IO DuckDBV2ValueHandle
-blobDuckValue factory value = withBytes value (\bytes -> output (c_duckdb_v2_value_create_blob factory bytes))
+blobDuckValue factory value = withBytes value (\bytes bytesLength -> output (c_duckdb_v2_value_create_blob factory bytes bytesLength))
 
 uuidDuckValue :: DuckDBV2FactoryHandle -> UUID.UUID -> IO DuckDBV2ValueHandle
 uuidDuckValue factory uuid =
@@ -1266,7 +1266,7 @@ bitDuckValue factory (BitString padding bits) = do
     throwInvalidArgument "BIT requires nonempty data and padding from 0 to 7"
   let nativePadding = complement ((1 `shiftL` (8 - fromIntegral padding)) - 1) :: Word8
       payload = BS.cons padding (BS.cons (BS.head bits .|. nativePadding) (BS.tail bits))
-  withBytes payload (\bytes -> output (c_duckdb_v2_value_create_bit factory bytes))
+  withBytes payload (\bytes bytesLength -> output (c_duckdb_v2_value_create_bit factory bytes bytesLength))
 
 bigNumDuckValue :: DuckDBV2FactoryHandle -> BigNum -> IO DuckDBV2ValueHandle
 bigNumDuckValue factory (BigNum value) =
@@ -1277,7 +1277,7 @@ bigNumDuckValue factory (BigNum value) =
     allocaBytes (fromIntegral size) \storage -> do
       encode storage size
       payload <- BS.packCStringLen (castPtr storage, fromIntegral size)
-      withBytes payload (\encoded -> output (c_duckdb_v2_value_create_bignum factory encoded))
+      withBytes payload (\encoded encodedLength -> output (c_duckdb_v2_value_create_bignum factory encoded encodedLength))
 
 -- | Write the unsigned big-endian magnitude of a non-negative number into a
 -- buffer in linear time, and give the buffer and its length to the action. The
@@ -1586,9 +1586,9 @@ structValueDuckValue builder@ValueBuilder{builderFactory = factory} StructValue{
   withCreatedValues
     (zipWith (\field logical -> fieldValueWithTypeDuckValue builder (structFieldValue logical) (structFieldValue field)) fields types)
     \values ->
-      withIdentifiers names \namePtr -> withArray values \valuePtr ->
+      withIdentifiers names \namePtr nameLengths -> withArray values \valuePtr ->
         declaredCompositeValue builder (LogicalTypeStruct structValueTypes) $
-          output (c_duckdb_v2_value_create_struct factory (ConstPtr namePtr) (ConstPtr valuePtr) (fromIntegral (length values)))
+          output (c_duckdb_v2_value_create_struct factory namePtr nameLengths (ConstPtr valuePtr) (fromIntegral (length values)))
 
 -- | Construct positional fields without inferring a TUPLE from field names.
 tupleValueDuckValue
@@ -1819,7 +1819,7 @@ decimalDuckValue factory DecimalValue{decimalWidth, decimalScale, decimalInteger
     throwInvalidArgument "invalid DECIMAL width or scale"
   when (abs decimalInteger >= 10 ^ decimalWidth) $ throwConversionError "DECIMAL value exceeds declared precision"
   huge <- integerToHugeInt decimalInteger
-  with huge (\ptr -> output (c_duckdb_v2_value_create_decimal factory (ConstPtr ptr) decimalWidth decimalScale))
+  with huge (\ptr -> output (c_duckdb_v2_value_create_decimal factory (ConstPtr ptr) (fromIntegral decimalWidth) (fromIntegral decimalScale)))
 
 intervalDuckValue :: DuckDBV2FactoryHandle -> IntervalValue -> IO DuckDBV2ValueHandle
 intervalDuckValue factory IntervalValue{intervalMonths, intervalDays, intervalMicros} =
@@ -1851,11 +1851,11 @@ integerToUHugeInt value = do
   pure (DuckDBV2UhugeintT (fromIntegral value) (fromIntegral (value `shiftR` 64)))
 
 -- | Borrow generated identifier views and reject embedded NUL bytes.
-withIdentifiers :: [Text] -> (Ptr DuckDBV2IdentifierT -> IO a) -> IO a
+withIdentifiers :: [Text] -> (ConstPtr (ConstPtr CChar) -> ConstPtr DuckDBIdx -> IO a) -> IO a
 withIdentifiers names action = do
   when (any (Text.any (== '\0')) names) $
     throwInvalidArgument "logical type name contains NUL"
-  withIdentifierArray names action
+  withTextArray names action
 
 -- | Raise the error of a value that does not fit its declared type. The text
 -- names the type as DuckDB does. See Note [Type texts] in

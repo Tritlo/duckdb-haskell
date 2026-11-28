@@ -65,7 +65,7 @@ module Database.DuckDB.Simple.Internal (
   instanceCastFactory,
   readConnectionVariant,
   withStatementHandle,
-  withQueryCString,
+  withQueryText,
   withQueryError,
   peekUtf8CString,
   duckDBTypeFromName,
@@ -125,7 +125,6 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
-import qualified Data.Text.Foreign as TextForeign
 import Database.DuckDB.Simple.CallbackMark (hasCallbackMark)
 import Database.DuckDB.Simple.Conversion (Conversion)
 import Database.DuckDB.Simple.FromField (FieldValue)
@@ -478,7 +477,7 @@ createEnvironment = mask_ do
 -- Use the package version because the native API version can stay unchanged.
 checkLibraryVersion :: IO ()
 checkLibraryVersion = do
-  actual <- output c_duckdb_v2_library_version >>= readText
+  actual <- outputText c_duckdb_v2_library_version
   unless (actual == expected) $
     throwIO
       ( SQLError
@@ -542,19 +541,21 @@ createInstance environment@Environment{environmentState} settings = keepAlive en
       needsInstance (name, _) = Text.toLower name `elem` runtimeOptions || (hasWhitelist && Text.toLower name == "enable_external_access")
       (deferredSettings, startupSettings) = partition needsInstance settings
       (runtimeSettings, externalAccessSettings) = partition ((/= "enable_external_access") . Text.toLower . fst) deferredSettings
-  raw <- withTextArray (map fst startupSettings) \names -> withTextArray (map snd startupSettings) \values ->
+  raw <- withTextArray (map fst startupSettings) \names namesLengths -> withTextArray (map snd startupSettings) \values valuesLengths ->
     output
       ( c_duckdb_v2_instance_create_with_options
           rawEnvironment
-          (ConstPtr (if null startupSettings then nullPtr else names))
-          (ConstPtr (if null startupSettings then nullPtr else values))
+          names
+          namesLengths
+          values
+          valuesLengths
           (fromIntegral (length startupSettings))
       )
   flip onException (destroy c_duckdb_v2_instance_destroy raw) do
     config <- output (c_duckdb_v2_instance_get_config raw)
     -- Set the whitelist before external access can be disabled.
-    forM_ (runtimeSettings ++ externalAccessSettings) \(name, value) -> withIdentifier name \key -> withText value \text ->
-      checked (c_duckdb_v2_config_set_option_text config key text DuckDBV2SettingScopeDefault)
+    forM_ (runtimeSettings ++ externalAccessSettings) \(name, value) -> withText name \key keyLength -> withText value \text textLength ->
+      checked (c_duckdb_v2_config_set_option_text config key keyLength text textLength DuckDBV2SettingScopeDefault)
     connections <- newChildren
     casts <- withInstanceFactory raw pure
     ref <- newIORef (InstanceOpen raw casts connections)
@@ -675,8 +676,8 @@ withParsedStatements conn query action = withQueryError query $ withConnectionHa
 -- | Parse SQL into owned handles, most recent first for cleanup. The caller
 -- must transfer or release them under a mask.
 parseStatements :: DuckDBV2ConnectionHandle -> Query -> IO [DuckDBV2SqlStatementHandle]
-parseStatements raw query = mask_ $ withQueryCString query \sql -> do
-  iterator <- output (c_duckdb_v2_parse_sql raw sql 1)
+parseStatements raw query = mask_ $ withQueryText query \sql sqlLength -> do
+  iterator <- output (c_duckdb_v2_parse_sql raw sql sqlLength 1)
   let destroyIterator = destroy c_duckdb_v2_statement_iterator_destroy iterator
       gather owned = do
         parsed <- flip onException (releaseParsed owned) do
@@ -714,8 +715,8 @@ createStatementFromParsedWithCollections parent query parsed collections = withQ
   handle <- prepareStatementHandle parent raw parsed
   flip onException (destroy c_duckdb_v2_prepared_statement_destroy handle) do
     -- The caller retains its parsed handle, so keep a separate metadata copy.
-    text <- output (c_duckdb_v2_sql_statement_get_text parsed) >>= readText
-    copied <- withQueryCString (Query text) \sql -> bracket (output (c_duckdb_v2_parse_sql raw sql 0)) (destroy c_duckdb_v2_statement_iterator_destroy) \iterator ->
+    text <- outputText (c_duckdb_v2_sql_statement_get_text parsed)
+    copied <- withQueryText (Query text) \sql sqlLength -> bracket (output (c_duckdb_v2_parse_sql raw sql sqlLength 0)) (destroy c_duckdb_v2_statement_iterator_destroy) \iterator ->
       output (c_duckdb_v2_statement_iterator_next iterator)
     flip onException (destroy c_duckdb_v2_sql_statement_destroy copied) do
       addStatementCollections query collections copied
@@ -775,13 +776,15 @@ addStatementCollections :: Query -> [(Text, DuckDBV2ColumnDataCollectionHandle, 
 addStatementCollections query collections statement = forM_ collections \(name, collection, columns) -> do
   when (any (Text.any (== '\0')) (name : columns)) $
     withQueryError query (throwInvalidArgument "collection name or column name contains NUL")
-  withIdentifier name \nativeName -> withIdentifierArray columns \nativeColumns ->
+  withText name \nativeName nativeNameLength -> withTextArray columns \nativeColumns nativeColumnsLengths ->
     checked
       ( c_duckdb_v2_statement_add_collection
           statement
           nativeName
+          nativeNameLength
           collection
-          (ConstPtr (if null columns then nullPtr else nativeColumns))
+          nativeColumns
+          nativeColumnsLengths
           (fromIntegral (length columns))
       )
 
@@ -801,7 +804,7 @@ parameterNames statement count = reverse <$> foldM readName [] [0 .. count - 1]
     -- V2 has no bulk accessor. A parser extension can supply names that
     -- differ from the statement text. Read the names in binding order.
     readName names index = do
-      name <- output (c_duckdb_v2_sql_statement_get_parameter_name statement (fromIntegral index)) >>= readIdentifier
+      name <- outputText (c_duckdb_v2_sql_statement_get_parameter_name statement (fromIntegral index))
       pure (name : names)
 
 -- | Error raised when an operation targets a closed connection.
@@ -1046,11 +1049,11 @@ withStatementHandle owner@Statement{statementState, statementConnection, stateme
 withQueryError :: Query -> IO a -> IO a
 withQueryError query action = action `catch` \err -> throwIO err{sqlErrorQuery = Just (fromMaybe query (sqlErrorQuery err))}
 
--- | Borrow SQL as a NUL-terminated UTF-8 string.
-withQueryCString :: Query -> (ConstPtr CChar -> IO a) -> IO a
-withQueryCString query@(Query text) action = do
+-- | Borrow SQL as UTF-8 text and its byte length. Reject a NUL byte.
+withQueryText :: Query -> (ConstPtr CChar -> DuckDBIdx -> IO a) -> IO a
+withQueryText query@(Query text) action = do
   when (Text.any (== '\0') text) $ withQueryError query (throwInvalidArgument "query contains NUL")
-  TextForeign.withCString text (action . ConstPtr)
+  withText text action
 
 -- | Copy a UTF-8 C string.
 peekUtf8CString :: (Coercible a CString) => a -> IO Text
@@ -1141,7 +1144,7 @@ executeParsedResult conn query parsed = withQueryError query $ withConnectionHan
   poke slot nullHandle
   flip onException (peek slot >>= destroy c_duckdb_v2_result_destroy) do
     runInterruptibleQuery conn $
-      checked (c_duckdb_v2_statement_execute raw parsed (ConstPtr nullPtr) (ConstPtr nullPtr) 0 slot)
+      checked (c_duckdb_v2_statement_execute raw parsed (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr nullPtr) 0 slot)
     peek slot
 
 -- | Execute a parsed statement directly and drain all its side effects. See
@@ -1157,19 +1160,20 @@ executePreparedResult :: Statement -> IO DuckDBV2ResultHandle
 executePreparedResult stmt = withStatementHandle stmt \handle -> mask_ $ alloca \slot -> do
   poke slot nullHandle
   flip onException (peek slot >>= destroy c_duckdb_v2_result_destroy) $
-    withBoundValues stmt \names values count -> do
+    withBoundValues stmt \names lengths values count -> do
       runInterruptibleQuery (statementConnection stmt) $
-        checked (c_duckdb_v2_prepared_statement_execute handle names values count slot)
+        checked (c_duckdb_v2_prepared_statement_execute handle names lengths values count slot)
       peek slot
 
 -- | Borrow parameter names and values until native execution returns.
-withBoundValues :: Statement -> (ConstPtr DuckDBV2IdentifierT -> ConstPtr DuckDBV2ValueHandle -> DuckDBIdx -> IO a) -> IO a
+withBoundValues
+  :: Statement -> (ConstPtr (ConstPtr CChar) -> ConstPtr DuckDBIdx -> ConstPtr DuckDBV2ValueHandle -> DuckDBIdx -> IO a) -> IO a
 withBoundValues stmt action = do
   bindings <- IntMap.toAscList <$> readIORef (statementBindings stmt)
   let names = map (\(idx, _) -> statementParameterNames stmt ! idx) bindings
       values = map snd bindings
-  withIdentifierArray names \namesPtr -> withArray values \valuesPtr ->
-    action (ConstPtr namesPtr) (ConstPtr valuesPtr) (fromIntegral (length bindings))
+  withTextArray names \namesPtr namesLengths -> withArray values \valuesPtr ->
+    action namesPtr namesLengths (ConstPtr valuesPtr) (fromIntegral (length bindings))
 
 -- | Execute a prepared Arrow result and register it for statement cleanup.
 -- Each array of the result has at most 'connectionArrowBatchSize' rows of the
@@ -1178,10 +1182,10 @@ executePreparedArrowResult :: Statement -> IO DuckDBV2ArrowResultHandle
 executePreparedArrowResult stmt = withStatementHandle stmt \handle -> mask_ $ alloca \slot -> do
   poke slot nullHandle
   flip onException (peek slot >>= destroy c_duckdb_v2_arrow_result_destroy) $
-    withBoundValues stmt \names values count -> do
+    withBoundValues stmt \names lengths values count -> do
       let batch = fromIntegral (connectionArrowBatchSize (connectionOptions (statementConnection stmt)))
       runInterruptibleQuery (statementConnection stmt) $
-        checked (c_duckdb_v2_prepared_statement_execute_arrow handle names values count batch slot)
+        checked (c_duckdb_v2_prepared_statement_execute_arrow handle names lengths values count batch slot)
       result <- peek slot
       writeIORef (statementArrowResult stmt) result
       pure result
@@ -1350,8 +1354,8 @@ preparedParameterType stmt idx = do
       pure rep
   where
     readParameterType = withStatementSchemas stmt \_ schema ->
-      alloca \name -> do
-        dtype <- output (c_duckdb_v2_schema_get_field schema (idx - 1) name)
+      do
+        (dtype, _) <- withTextOutput \name nameLength -> output (c_duckdb_v2_schema_get_field schema (idx - 1) name nameLength)
         ident <- output (c_duckdb_v2_logical_type_get_id dtype)
         -- The binding uses the base type. See Note [Type aliases] in
         -- "Database.DuckDB.Simple.LogicalRep".

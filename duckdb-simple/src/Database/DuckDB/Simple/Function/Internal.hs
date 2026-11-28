@@ -317,7 +317,7 @@ registerScalarFunction target name proxy installers = do
           (\allocate -> installAll (installers readArgument allocate scalarFun))
           (attachOpaque (c_duckdb_v2_scalar_function_set_user_data scalarFun))
           \installCallbacks -> do
-            withIdentifier name $ checked . c_duckdb_v2_scalar_function_set_name scalarFun
+            withText name \text textLength -> checked (c_duckdb_v2_scalar_function_set_name scalarFun text textLength)
             signature <- output (c_duckdb_v2_scalar_function_get_signature scalarFun)
             configureFunctionSignature factory (positionalSignature parameters (Just result)) signature
             when (isVolatile proxy) $

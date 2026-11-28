@@ -1213,8 +1213,10 @@ testTableIntegers = withConnection ":memory:" \conn -> do
         )
   query_ conn "SELECT k, l, n, p::VARCHAR FROM typed_text_maps()"
     >>= (@?= [(keyed, listed, maps, "{7=1.500}" :: Text) | maps <- nestedMaps])
-  -- DuckDB sums a UHUGEINT column as a DOUBLE.
-  query_ conn "SELECT typeof(sum(v)), sum(v) FROM typed_naturals()" >>= (@?= [("DOUBLE" :: Text, 2 ^ (128 :: Int) :: Double)])
+  -- DuckDB 2.1 sums a UHUGEINT column as a UHUGEINT, and the sum of these
+  -- values is outside its range.
+  query_ conn "SELECT typeof(sum(v)), sum(v) FROM typed_naturals() WHERE label = 'small'" >>= (@?= [("UHUGEINT" :: Text, 7 :: Natural)])
+  assertSqlError "Overflow in UHUGEINT addition" (query_ conn "SELECT sum(v) FROM typed_naturals()" :: IO [Only Natural])
   -- toDuckValue raises an error for a value outside the range. A BIGNUM value
   -- would reach the HUGEINT column, and DuckDB casts the BIGNUM 2^128 to 0.
   let outside typeName = "Conversion Error: duckdb-simple: the value 340282366920938463463374607431768211456 is outside the range of " <> typeName
@@ -1535,8 +1537,6 @@ testSizedArray = withConnection ":memory:" \conn -> do
       }
   createTableFunction conn "sized_table" ["total"] \(Only values) -> pure [Only (total values)]
   -- The third part is the type of the error for a LIST of another length.
-  -- DuckDB casts the parameter of a table function as a constant value, and
-  -- that cast raises ErrorInputInvalid "Failed to cast value".
   let positions :: [(String, Text -> Text, ErrorType)]
       positions =
         [ ("scalar argument", \v -> "SELECT sized_argument(" <> v <> ")", ErrorTypeConversion)
@@ -1545,7 +1545,7 @@ testSizedArray = withConnection ":memory:" \conn -> do
         , ("list argument", \v -> "SELECT sized_list([" <> v <> "])", ErrorTypeConversion)
         , ("record field", \v -> "SELECT sized_record({'boxed': " <> v <> "})", ErrorTypeConversion)
         , ("aggregate argument", \v -> "SELECT sized_aggregate(" <> v <> ")", ErrorTypeConversion)
-        , ("table function parameter", \v -> "SELECT * FROM sized_table(" <> v <> ")", ErrorInputInvalid)
+        , ("table function parameter", \v -> "SELECT * FROM sized_table(" <> v <> ")", ErrorTypeConversion)
         ]
       values :: ErrorType -> [(String, Text, Either (ErrorType, Text) Int64)]
       values lengthError =

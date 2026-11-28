@@ -118,7 +118,7 @@ testScalar = withConnection ":memory:" \connection -> do
     R.registerScalarFunctionWith
       target
       ( \function -> do
-          R.withIdentifier "managed_target_default" (R.checked . c_duckdb_v2_scalar_function_set_name function)
+          R.withText "managed_target_default" (\text textLength -> R.checked (c_duckdb_v2_scalar_function_set_name function text textLength))
           R.output (c_duckdb_v2_scalar_function_get_signature function) >>= R.configureFunctionSignature factory (scalarSignature [left])
       )
       (R.scalarCallbacks scalarSum)
@@ -160,7 +160,7 @@ testScalarResolution = withConnection ":memory:" \connection -> do
     R.registerScalarFunctionWith
       target
       ( \function -> do
-          R.withIdentifier "managed_resolved" (R.checked . c_duckdb_v2_scalar_function_set_name function)
+          R.withText "managed_resolved" (\text textLength -> R.checked (c_duckdb_v2_scalar_function_set_name function text textLength))
           R.output (c_duckdb_v2_scalar_function_get_signature function) >>= R.configureFunctionSignature factory signature
           docs <- R.output (c_duckdb_v2_scalar_function_get_docs function)
           Docs.setFunctionDocs docs (Docs.FunctionDocs (Just "Preserve the input type.") [("Example", "SELECT managed_resolved(42)")] ["test"])
@@ -238,7 +238,7 @@ testStatistics = withConnection ":memory:" \connection -> do
     R.registerScalarFunctionWithStats
       target
       ( \function -> do
-          R.withIdentifier "managed_stats_scalar" (R.checked . c_duckdb_v2_scalar_function_set_name function)
+          R.withText "managed_stats_scalar" (\text textLength -> R.checked (c_duckdb_v2_scalar_function_set_name function text textLength))
           R.output (c_duckdb_v2_scalar_function_get_signature function)
             >>= R.configureFunctionSignature factory (scalarSignature [R.parameter "value" bigint])
       )
@@ -247,7 +247,7 @@ testStatistics = withConnection ":memory:" \connection -> do
     R.registerAggregateFunctionWithStats
       target
       ( \function -> do
-          R.withIdentifier "managed_stats_sum" (R.checked . c_duckdb_v2_aggregate_function_set_name function)
+          R.withText "managed_stats_sum" (\text textLength -> R.checked (c_duckdb_v2_aggregate_function_set_name function text textLength))
           R.output (c_duckdb_v2_aggregate_function_get_signature function)
             >>= R.configureFunctionSignature factory (scalarSignature [R.parameter "value" bigint])
       )
@@ -256,7 +256,7 @@ testStatistics = withConnection ":memory:" \connection -> do
     R.registerTableFunctionWithStats
       target
       ( \function -> do
-          R.withIdentifier "managed_stats_scan" (R.checked . c_duckdb_v2_table_function_set_name function)
+          R.withText "managed_stats_scan" (\text textLength -> R.checked (c_duckdb_v2_table_function_set_name function text textLength))
           R.output (c_duckdb_v2_table_function_get_signature function)
             >>= R.configureFunctionSignature factory (R.FunctionSignature [R.parameter "count" bigint] Nothing)
       )
@@ -309,7 +309,7 @@ testPragma = withConnection ":memory:" \connection -> do
   Pragma.registerPragmaFunctionWith
     (R.ConnectionTarget connection)
     ( \function -> do
-        R.withIdentifier "managed_exec" (R.checked . c_duckdb_v2_pragma_function_set_name function)
+        R.withText "managed_exec" (\text textLength -> R.checked (c_duckdb_v2_pragma_function_set_name function text textLength))
         docs <- R.output (c_duckdb_v2_pragma_function_get_docs function)
         Docs.setFunctionDocs docs Docs.defaultFunctionDocs{Docs.functionDescription = Just "Count calls."}
     )
@@ -411,7 +411,7 @@ testAggregateCleanup = do
     let target = R.ConnectionTarget connection
     R.withRegistrationFactory target \factory -> do
       let configure name function = do
-            R.withIdentifier name (R.checked . c_duckdb_v2_aggregate_function_set_name function)
+            R.withText name (\text textLength -> R.checked (c_duckdb_v2_aggregate_function_set_name function text textLength))
             signature <- R.output (c_duckdb_v2_aggregate_function_get_signature function)
             R.configureFunctionSignature factory (scalarSignature [R.parameter "value" bigint]) signature
       R.registerAggregateFunctionWithCleanup target (release "used") (configure "managed_owned_sum") sumCallbacks
@@ -447,18 +447,20 @@ tableDefinition = (R.tableCallbacks bind execute){R.tableInitGlobalCallback = Ju
         R.output (c_duckdb_v2_value_get_bigint value)
       R.setCallbackState (c_duckdb_v2_function_bind_set_bind_data input) (amount :: Int64)
       bracket
-        ( R.output (c_duckdb_v2_context_get_factory context) >>= \factory -> R.output (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (ConstPtr nullPtr) (ConstPtr nullPtr) 0)
+        ( R.output (c_duckdb_v2_context_get_factory context) >>= \factory ->
+            R.output
+              (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr nullPtr) 0)
         )
         (R.destroy c_duckdb_v2_logical_type_destroy)
-        \dtype -> R.withIdentifier "amount" \name -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name dtype)
+        \dtype -> R.withText "amount" \name nameLength -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name nameLength dtype)
     initialize info _ = do
-      amount <- R.getCallbackState (c_duckdb_v2_table_function_init_global_get_bind_data info)
+      amount <- R.getCallbackState (c_duckdb_v2_data_source_init_global_get_bind_data info)
       state <- newIORef (Just (amount :: Int64))
-      R.setCallbackState (c_duckdb_v2_table_function_init_global_set_global_state info) state
+      R.setCallbackState (c_duckdb_v2_data_source_init_global_set_global_state info) state
     execute info _ = do
-      state <- R.getCallbackState (c_duckdb_v2_table_function_exec_get_global_state info) :: IO (IORef (Maybe Int64))
+      state <- R.getCallbackState (c_duckdb_v2_data_source_exec_get_global_state info) :: IO (IORef (Maybe Int64))
       amount <- atomicModifyIORef' state (\value -> (Nothing, value))
-      chunk <- R.output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+      chunk <- R.output (c_duckdb_v2_data_source_exec_get_output_chunk info)
       vector <- R.output (c_duckdb_v2_data_chunk_get_vector chunk 0)
       writeIntegers vector (maybe [] (\count -> [42 .. 41 + count]) amount)
 
@@ -693,10 +695,10 @@ replacement number info _ =
   bracket (R.output (c_duckdb_v2_replacement_scan_get_name info)) (R.destroy c_duckdb_v2_qname_destroy) \name -> do
     count <- R.output (c_duckdb_v2_qname_get_part_count name)
     when (count == 1) do
-      part <- R.output (c_duckdb_v2_qname_get_part name 0) >>= R.readIdentifier
-      when (part == "managed_missing")
-        $ R.withText ("SELECT " <> Text.pack (show number) <> "::BIGINT AS amount")
-        $ R.checked . c_duckdb_v2_replacement_scan_set_subquery info
+      part <- R.outputText (c_duckdb_v2_qname_get_part name 0)
+      when (part == "managed_missing") $
+        R.withText ("SELECT " <> Text.pack (show number) <> "::BIGINT AS amount") $
+          \sql sqlLength -> R.checked (c_duckdb_v2_replacement_scan_set_subquery info sql sqlLength)
 
 testReplacement :: Assertion
 testReplacement = withEnvironment \environment -> withInstance environment [] \instance' -> do
@@ -749,7 +751,7 @@ testInvalidErrorText =
     withConnection ":memory:" \connection -> do
       withConnectionHandle connection \native -> withConnectionFactory native \factory ->
         bracket (R.output (c_duckdb_v2_scalar_function_create factory)) (R.destroy c_duckdb_v2_scalar_function_destroy) \function -> do
-          R.withIdentifier "invalid_error_text" (R.checked . c_duckdb_v2_scalar_function_set_name function)
+          R.withText "invalid_error_text" (\text textLength -> R.checked (c_duckdb_v2_scalar_function_set_name function text textLength))
           R.output (c_duckdb_v2_scalar_function_get_signature function) >>= R.configureFunctionSignature factory (scalarSignature [])
           R.checked (c_duckdb_v2_scalar_function_set_exec_callback function (DuckDBV2ScalarFunctionExecCallbackFn exec))
           R.checked (c_duckdb_v2_connection_register_scalar_function native function)
@@ -764,7 +766,7 @@ testInvalidErrorText =
     invalidText _ _ err = do
       info <- peek err
       void (c_duckdb_v2_error_info_set_code info DuckDBV2ErrorInputInvalid)
-      withBytes "bad \xff message" (void . c_duckdb_v2_error_info_set_text info)
+      withBytes "bad \xff message" (\text textLength -> void (c_duckdb_v2_error_info_set_text info text textLength))
 
 testRelease :: Assertion
 testRelease = do

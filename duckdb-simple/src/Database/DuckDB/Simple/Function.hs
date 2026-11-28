@@ -239,8 +239,8 @@ deleteFunction conn name = do
 -- | Parse a qualified function name with @duckdb_v2_qname_parse@, and quote
 -- each part with 'quoteIdentifier'.
 qualifyIdentifier :: Text -> IO Text
-qualifyIdentifier name = withText name \text ->
-  bracket (output (c_duckdb_v2_qname_parse text)) (destroy c_duckdb_v2_qname_destroy) \qname -> do
+qualifyIdentifier name = withText name \text textLength ->
+  bracket (output (c_duckdb_v2_qname_parse text textLength)) (destroy c_duckdb_v2_qname_destroy) \qname -> do
     count <- output (c_duckdb_v2_qname_get_part_count qname)
-    parts <- forM (indices count) \index -> output (c_duckdb_v2_qname_get_part qname index) >>= readIdentifier
+    parts <- forM (indices count) \index -> outputText (c_duckdb_v2_qname_get_part qname index)
     pure (Text.intercalate "." (map quoteIdentifier parts))

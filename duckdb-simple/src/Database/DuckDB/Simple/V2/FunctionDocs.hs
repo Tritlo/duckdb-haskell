@@ -43,9 +43,9 @@ defaultFunctionDocs = FunctionDocs Nothing [] []
 setFunctionDocs :: DuckDBV2FunctionDocsHandle -> FunctionDocs -> IO ()
 setFunctionDocs docs FunctionDocs{functionDescription, functionExamples, functionCategories} = do
   forM_ functionDescription \description ->
-    withText description (checked . c_duckdb_v2_function_docs_set_description docs)
+    withText description (\text textLength -> checked (c_duckdb_v2_function_docs_set_description docs text textLength))
   forM_ functionExamples \(title, sql) ->
-    withText title \nativeTitle ->
-      withText sql \nativeSQL -> checked (c_duckdb_v2_function_docs_add_example docs nativeTitle nativeSQL)
+    withText title \nativeTitle nativeTitleLength ->
+      withText sql \nativeSQL nativeSQLLength -> checked (c_duckdb_v2_function_docs_add_example docs nativeTitle nativeTitleLength nativeSQL nativeSQLLength)
   forM_ functionCategories \category ->
-    withText category (checked . c_duckdb_v2_function_docs_add_category docs)
+    withText category (\text textLength -> checked (c_duckdb_v2_function_docs_add_category docs text textLength))

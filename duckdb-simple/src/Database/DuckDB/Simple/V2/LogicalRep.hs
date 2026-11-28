@@ -32,7 +32,6 @@ import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Array (withArray)
 import Foreign.Marshal.Utils (with)
 import Foreign.Ptr (nullPtr)
-import Foreign.Storable (peek)
 
 -- | Copy a native logical type into a Haskell type tree. A type with an alias
 -- gives 'LogicalTypeAlias', at each depth. See Note [Type aliases] in
@@ -78,13 +77,13 @@ data EnumDictionary = ReadEnumDictionary | OmitEnumDictionary
 convertLogicalType :: Maybe DuckDBV2FactoryHandle -> EnumDictionary -> DuckDBV2LogicalTypeHandle -> IO LogicalTypeRep
 convertLogicalType factory dictionary logical = do
   dtype <- output (c_duckdb_v2_logical_type_get_id logical)
-  let parameter index action = alloca \nameSlot ->
-        bracket (output (c_duckdb_v2_logical_type_get_param logical index nameSlot)) (destroy c_duckdb_v2_value_destroy) \value -> do
-          name <- peek nameSlot >>= readIdentifier
-          action name value
+  let parameter index action = alloca \name -> alloca \nameLength ->
+        bracket (output (c_duckdb_v2_logical_type_get_param logical index name nameLength)) (destroy c_duckdb_v2_value_destroy) \value -> do
+          text <- peekText name nameLength
+          action text value
       child index = parameter index \_ value ->
         bracket (output (c_duckdb_v2_value_get_type value)) destroyLogicalType (convertLogicalType factory dictionary)
-      string index = parameter index \_ value -> output (c_duckdb_v2_value_get_varchar value) >>= readText
+      string index = parameter index \_ value -> outputText (c_duckdb_v2_value_get_varchar value)
       count = output (c_duckdb_v2_logical_type_get_param_count logical) >>= word64ToInt
       fields make = do
         size <- count
@@ -129,14 +128,14 @@ convertLogicalType factory dictionary logical = do
     Nothing -> pure base
     Just nativeFactory -> do
       ident <- logicalTypeIdFromNative dtype
-      typeName <- output (c_duckdb_v2_logical_type_get_name logical) >>= readIdentifier
+      typeName <- outputText (c_duckdb_v2_logical_type_get_name logical)
       -- See Note [Type aliases] in "Database.DuckDB.Simple.LogicalRep".
       hasAlias <-
         if typeName /= logicalTypeIdName ident
           then pure True
-          else withIdentifier typeName \name ->
+          else withText typeName \name nameLength ->
             bracket
-              (output (c_duckdb_v2_factory_create_type_with_alias nativeFactory logical name))
+              (output (c_duckdb_v2_factory_create_type_with_alias nativeFactory logical name nameLength))
               destroyLogicalType
               (\aliased -> (/= 0) <$> output (c_duckdb_v2_logical_type_is_equal logical aliased))
       pure (if hasAlias then LogicalTypeAlias typeName base else base)
@@ -158,20 +157,17 @@ logicalTypeFromRepWith
 logicalTypeFromRepWith factory resolve = create
   where
     boxed rep = bracket (create rep) destroyLogicalType (output . c_duckdb_v2_value_create_type factory)
-    text value = withText value (output . c_duckdb_v2_value_create_varchar factory)
-    fromText value = withText value (output . c_duckdb_v2_factory_create_type_from_text factory)
-    fromName value = withIdentifier value \part ->
-      bracket (output (c_duckdb_v2_qname_create part 1)) (destroy c_duckdb_v2_qname_destroy) \name ->
-        output (c_duckdb_v2_factory_create_type_from_name factory name (ConstPtr nullPtr) (ConstPtr nullPtr) 0)
+    text value = withText value (\chars count -> output (c_duckdb_v2_value_create_varchar factory chars count))
+    fromText value = withText value (\chars count -> output (c_duckdb_v2_factory_create_type_from_text factory chars count))
+    fromName value = withTextArray [value] \parts partLengths ->
+      bracket (output (c_duckdb_v2_qname_create parts partLengths 1)) (destroy c_duckdb_v2_qname_destroy) \name ->
+        output (c_duckdb_v2_factory_create_type_from_name factory name (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr nullPtr) 0)
     construct dtype names actions = do
       when (any (Text.any (== '\0')) names) $
         throwInvalidArgument (Text.pack "logical type name contains NUL")
       withCreatedValues actions \values ->
-        withArray values \valuePtr ->
-          if null names
-            then output (c_duckdb_v2_factory_create_type_from_id factory dtype (ConstPtr nullPtr) (ConstPtr valuePtr) (fromIntegral (length values)))
-            else withIdentifierArray names \namePtr ->
-              output (c_duckdb_v2_factory_create_type_from_id factory dtype (ConstPtr namePtr) (ConstPtr valuePtr) (fromIntegral (length values)))
+        withArray values \valuePtr -> withTextArray names \namePtr nameLengths ->
+          output (c_duckdb_v2_factory_create_type_from_id factory dtype namePtr nameLengths (ConstPtr valuePtr) (fromIntegral (length values)))
     -- The binding resolver supplies CRS leaves. See Note [Bind-time CRS types].
     create rep = resolve rep >>= maybe (constructRep rep) pure
     constructRep = \case
@@ -204,7 +200,7 @@ logicalTypeFromRepWith factory resolve = create
       LogicalTypeStruct fields
         | null (elems fields) ->
             bracket
-              (output (c_duckdb_v2_value_create_struct factory (ConstPtr nullPtr) (ConstPtr nullPtr) 0))
+              (output (c_duckdb_v2_value_create_struct factory (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr nullPtr) 0))
               destroyValue
               (output . c_duckdb_v2_value_get_logical_type)
       LogicalTypeStruct fields -> construct DuckDBV2LogicalTypeIdStruct (map structFieldName (elems fields)) (map (boxed . structFieldValue) (elems fields))
@@ -219,7 +215,7 @@ logicalTypeFromRepWith factory resolve = create
         when (Text.any (== '\0') name) $
           throwInvalidArgument (Text.pack "logical type name contains NUL")
         bracket (create base) destroyLogicalType \logical ->
-          withIdentifier name (output . c_duckdb_v2_factory_create_type_with_alias factory logical)
+          withText name (\chars count -> output (c_duckdb_v2_factory_create_type_with_alias factory logical chars count))
 
 -- | Reject a native count that does not fit a Haskell array index.
 word64ToInt :: (Integral a) => a -> IO Int
@@ -270,10 +266,11 @@ Typed NULLs and empty containers use the same resolver as nonempty values.
 directGeometryType :: DuckDBV2FactoryHandle -> Text -> IO (Maybe DuckDBV2LogicalTypeHandle)
 directGeometryType factory crs = mask_ do
   validateGeometryCRS crs
-  logical <- withText crs \text ->
-    bracket (output (c_duckdb_v2_value_create_varchar factory text)) destroyValue \value ->
+  logical <- withText crs \text textLength ->
+    bracket (output (c_duckdb_v2_value_create_varchar factory text textLength)) destroyValue \value ->
       with value \values ->
-        output (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdGeometry (ConstPtr nullPtr) (ConstPtr values) 1)
+        output
+          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdGeometry (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr values) 1)
   count <- output (c_duckdb_v2_logical_type_get_param_count logical) `onException` destroyLogicalType logical
   if count == 0 then destroyLogicalType logical >> pure Nothing else pure (Just logical)
 
@@ -288,14 +285,14 @@ queryGeometryType :: Text -> DuckDBV2InstanceHandle -> IO DuckDBV2LogicalTypeHan
 queryGeometryType crs instance_ = mask_ $
   bracket (output (c_duckdb_v2_connection_create instance_)) (destroy c_duckdb_v2_connection_destroy) \connection ->
     withSQLStatement connection sql \parsed -> withConnectionFactory connection \factory ->
-      withText crs \name -> bracket (output (c_duckdb_v2_value_create_varchar factory name)) destroyValue \label ->
+      withText crs \name nameLength -> bracket (output (c_duckdb_v2_value_create_varchar factory name nameLength)) destroyValue \label ->
         with label \param ->
           bracket
-            (output (c_duckdb_v2_statement_execute connection parsed (ConstPtr nullPtr) (ConstPtr param) 1))
+            (output (c_duckdb_v2_statement_execute connection parsed (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr param) 1))
             (destroy c_duckdb_v2_result_destroy)
             \result ->
-              bracket (output (c_duckdb_v2_result_get_schema result)) (destroy c_duckdb_v2_schema_destroy) \schema -> alloca \nameSlot -> do
-                logical <- output (c_duckdb_v2_schema_get_field schema 0 nameSlot)
+              bracket (output (c_duckdb_v2_result_get_schema result)) (destroy c_duckdb_v2_schema_destroy) \schema -> do
+                (logical, _) <- withTextOutput \field fieldLength -> output (c_duckdb_v2_schema_get_field schema 0 field fieldLength)
                 count <- output (c_duckdb_v2_logical_type_get_param_count logical)
                 when (count == 0) $ throwInvalidArgument (Text.pack "the type query did not preserve the GEOMETRY CRS")
                 output (c_duckdb_v2_logical_type_copy logical)

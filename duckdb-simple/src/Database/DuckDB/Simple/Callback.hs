@@ -78,8 +78,9 @@ withDataSource target action = withRegistrationFactory target \factory ->
 -- until the instance handle is destroyed. The library destroys that handle only
 -- after it closes each child of the instance (Note [Native handle ownership] in
 -- "Database.DuckDB.Simple.Internal"), and a callback runs only in a statement on
--- a connection of the instance. A callback keeps the factory and not the connection, for the
--- reason that withVariantReader in "Database.DuckDB.Simple.Copy.Internal" gives.
+-- a connection of the instance. A callback keeps the factory and not the
+-- connection, because a catalog-owned callback must not keep the managed
+-- instance alive.
 -- See Note [User casts and the casts of the library] in
 -- "Database.DuckDB.Simple.Materialize".
 targetCastFactory :: RegistrationTarget -> IO (Maybe DuckDBV2FactoryHandle)

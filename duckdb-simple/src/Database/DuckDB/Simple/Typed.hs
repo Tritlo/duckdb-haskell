@@ -45,9 +45,8 @@ import Database.DuckDB.Simple.Materialize (
   materializeValue,
   prepareGeometryReader,
   prepareVectorReader,
-  readCallbackVariant,
   readFactoryHandle,
-  readInstanceVariant,
+  readVariant,
  )
 import Database.DuckDB.Simple.Native
 import Database.DuckDB.Simple.ToField (DuckDBColumnType (..), ToDuckValue (..))
@@ -157,7 +156,7 @@ readBoundField :: TypeScope -> ReadFactory -> DuckDBV2FunctionBindInfoHandle -> 
 readBoundField scope factory info name index =
   bracket (output (c_duckdb_v2_function_bind_get_arg_value info index)) destroyValue \value ->
     Field name (fromIntegral index)
-      <$> materializeValue readCallbackVariant factory value
+      <$> materializeValue factory value
       <*> scopedTypeRep scope (pure (readFactoryHandle factory)) (output (c_duckdb_v2_value_get_logical_type value))
 
 {- Note [Function argument readers]
@@ -169,14 +168,12 @@ connection, and an aggregate update has no callback context.
 A registration takes the host instance factory when available. An extension
 opens a private instance on the first argument read or aggregate result
 write that needs a factory. GEOMETRY inputs use its built-in cast to BLOB.
-A VARIANT read always needs the private instance because its metadata query
-can run while the caller holds a host instance lock. See Note [VARIANT reads inside callbacks]
-in "Database.DuckDB.Simple.Materialize".
+VARIANT inputs use the same factory. See Note [VARIANT decoding] in
+"Database.DuckDB.Simple.Materialize".
 
-An MVar protects instance creation. Each VARIANT vector gets its own
-connection and decoder state, so concurrent calls can decode independently.
-The native callback owner releases the instance and its environment after
-the last bound or executing function releases the callbacks.
+An MVar protects instance creation. The native callback owner releases the
+instance and its environment after the last bound or executing function
+releases the callbacks.
 -}
 
 -- | Prepare a vector's fields within the current callback's type scope.
@@ -202,7 +199,7 @@ newArgumentReader target = do
       readers =
         FallbackReaders
           (\logical -> factory >>= \f -> logicalTypeToRep f logical)
-          (\vector -> helper >>= \instance_ -> readInstanceVariant instance_ vector)
+          (\vector -> factory >>= \f -> readVariant (InstanceFactory f) vector)
           (\vector -> factory >>= \f -> prepareGeometryReader (InstanceFactory f) vector)
       readArgument scope index vector = do
         readValue <- prepareVectorReader readers vector

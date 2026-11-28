@@ -34,7 +34,6 @@ import Database.DuckDB.Simple.Internal (
   Instance,
   connectionInstance,
   instanceCastFactory,
-  readConnectionVariant,
   withConnectionHandle,
   withInstanceHandle,
  )
@@ -145,7 +144,7 @@ getConfigValue conn name = do
     config <- output (c_duckdb_v2_connection_get_config handle)
     casts <- instanceCastFactory (connectionInstance conn)
     withOptionValue config name \value scope -> do
-      copied <- materializeValue (readConnectionVariant conn) (InstanceFactory casts) value
+      copied <- materializeValue (InstanceFactory casts) value
       pure (copied, scope)
 
 -- | Copy the typed static default of an option. An unknown option name raises
@@ -163,7 +162,7 @@ getConfigDefaultValue conn name = do
         bracket
           (output (c_duckdb_v2_option_get_default_value option))
           (destroy c_duckdb_v2_value_destroy)
-          (materializeValue (readConnectionVariant conn) (InstanceFactory casts))
+          (materializeValue (InstanceFactory casts))
 
 -- | Set an option from a typed Haskell value. Native code casts it to the option type.
 setConfigValue :: (ToDuckValue a) => Connection -> SettingScope -> Text -> a -> IO ()

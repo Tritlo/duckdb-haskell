@@ -17,7 +17,7 @@ import Control.Monad (forM, when)
 import Data.Text (Text)
 import Database.DuckDB.Simple.FromField (FieldValue)
 import Database.DuckDB.Simple.Internal (Connection, connectionInstance, instanceCastFactory, withConnectionHandle)
-import Database.DuckDB.Simple.Materialize (ReadFactory (..), materializeValue, rejectRows)
+import Database.DuckDB.Simple.Materialize (ReadFactory (..), materializeValue)
 import Database.DuckDB.Simple.Native
 
 -- | One query or operator node. Metric order is unspecified. Any metric or
@@ -52,9 +52,8 @@ queryMetrics connection = withConnectionHandle connection \native ->
   bracket (output (c_duckdb_v2_connection_get_query_metrics native)) (destroy c_duckdb_v2_query_metrics_destroy) \snapshot -> do
     casts <- instanceCastFactory (connectionInstance connection)
     root <- output (c_duckdb_v2_query_metrics_get_root snapshot)
-    copyNode (materializeValue unexpectedVariant (InstanceFactory casts)) root
+    copyNode (materializeValue (InstanceFactory casts)) root
   where
-    unexpectedVariant = rejectRows (throwInternalError "query metrics must be numeric")
     copyNode readValue node = do
       name <- outputText (c_duckdb_v2_query_metrics_node_get_name node)
       metricCount <- output (c_duckdb_v2_query_metrics_node_get_metric_count node)

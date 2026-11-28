@@ -153,7 +153,7 @@ build and its installed extensions.
 | Triggers, DML in CTEs, nested schemas, NEAREST joins, variables, JSON mutation, recursive CTE additions | `query` and `execute` |
 | PEG parser and lambda syntax changes | `query` and `execute`. Client SQL needs `SELECT`; bare expression statements use the CLI's shell grammar. |
 | Quack, CONNECT, remote pushdown | SQL with the required extensions |
-| VARIANT and GEOMETRY | V2 binding and decoding, SQL metadata, native casts, and geometry codecs |
+| VARIANT and GEOMETRY | V2 binding and decoding, `duckdb_v2_value_variant_to_value`, native casts, and geometry codecs |
 | Nanosecond TIMESTAMPTZ | V2 value access and typed conversion |
 | Asynchronous I/O, storage format 2.0, query optimizations | The native engine through SQL |
 | Timezones, collations, extension repositories | SQL |

@@ -2256,40 +2256,33 @@ valueRegressionTests =
     , testCase "TIMETZ offsets with seconds read without rounding" $ withConnection ":memory:" \conn ->
         (query_ conn "SELECT '12:00:00+01:23:45'::TIMETZ" :: IO [Only TimeWithZone]) >>= (@?= [Only (TimeWithZone (TimeOfDay 12 0 0) 5025)])
     , testCase "a failure of the reader of a chunk gives the error of DuckDB and releases each chunk" $ withConnection ":memory:" \conn -> do
-        -- The VARIANT reader runs its metadata query on a helper connection, and
-        -- that query needs an expression depth of 11. A GLOBAL depth of 10 thus
-        -- fails the reader at the bind of that query, and the SESSION depth of
-        -- the caller lets the query of the case run.
-        _ <- execute_ conn "SET GLOBAL max_expression_depth = 10"
-        _ <- execute_ conn "SET SESSION max_expression_depth = 1000"
-        let rows = "SELECT 42::BIGINT::VARIANT FROM range(10000)"
-        try (query_ conn rows :: IO [Only FieldValue]) >>= \case
+        -- DuckDB 2.1 converts a VARIANT of at most 127 nested levels below its
+        -- root, so the VARIANT reader fails for a deeper value. See
+        -- Note [VARIANT decoding] in "Database.DuckDB.Simple.Materialize".
+        let rows depth =
+              Query
+                ( "SELECT (repeat('[', "
+                    <> Text.pack (show depth)
+                    <> ") || '7' || repeat(']', "
+                    <> Text.pack (show depth)
+                    <> "))::JSON::VARIANT FROM range(10000)"
+                )
+        try (query_ conn (rows (130 :: Int)) :: IO [Only FieldValue]) >>= \case
           Left SQLError{sqlErrorMessage, sqlErrorType} -> do
-            assertBool (Text.unpack sqlErrorMessage) ("expression depth" `Text.isInfixOf` sqlErrorMessage)
-            sqlErrorType @?= Just ErrorQueryBinder
+            assertBool (Text.unpack sqlErrorMessage) ("maximum recursion depth" `Text.isInfixOf` sqlErrorMessage)
+            sqlErrorType @?= Just ErrorInputInvalid
           Right result -> assertFailure ("expected the error of the VARIANT reader, got " <> show (length result) <> " rows")
         (query_ conn "SELECT 42" :: IO [Only Int]) >>= (@?= [Only 42])
-        _ <- execute_ conn "SET GLOBAL max_expression_depth = 1000"
-        (length <$> (query_ conn rows :: IO [Only FieldValue])) >>= (@?= 10000)
-    , testCase "a failure of the reader of a later chunk of a stream gives the error of DuckDB" $
-        withEnvironment \environment -> withInstance environment [] \instance' ->
-          withConnectionOn instance' \conn -> withConnectionOn instance' \other -> do
-            _ <- execute_ conn "SET SESSION max_expression_depth = 1000"
-            -- Metadata reuses its prepared plan. The unusual key needs the
-            -- extraction query, which binds again for each chunk. A lower
-            -- GLOBAL depth fails that bind after the first chunk.
-            let step count (Only (_ :: FieldValue)) = do
-                  when (count == 0) $ do
-                    _ <- execute_ other "SET GLOBAL max_expression_depth = 3"
-                    pure ()
-                  pure (count + 1)
-            let rows = "SELECT json_object('', i)::VARIANT FROM range(10000) t(i)"
-            try (Streaming.fold_ conn rows (0 :: Int) step) >>= \case
-              Left SQLError{sqlErrorMessage} -> assertBool (Text.unpack sqlErrorMessage) ("expression depth" `Text.isInfixOf` sqlErrorMessage)
-              Right count -> assertFailure ("expected the error of the VARIANT reader, got " <> show count <> " rows")
-            (query_ conn "SELECT 42" :: IO [Only Int]) >>= (@?= [Only 42])
-            _ <- execute_ conn "SET GLOBAL max_expression_depth = 1000"
-            (length <$> (query_ conn rows :: IO [Only FieldValue])) >>= (@?= 10000)
+        (length <$> (query_ conn (rows (2 :: Int)) :: IO [Only FieldValue])) >>= (@?= 10000)
+    , testCase "a failure of the reader of a later chunk of a stream gives the error of DuckDB" $ withConnectionWithConfig ":memory:" [("threads", "1")] \conn -> do
+        -- The first chunks hold shallow values. A later chunk holds values
+        -- that are too deep for the VARIANT reader.
+        let rows = "SELECT CASE WHEN i < 5000 THEN i::VARIANT ELSE (repeat('[', 130) || '7' || repeat(']', 130))::JSON::VARIANT END FROM range(10000) t(i)"
+            step count (Only (_ :: FieldValue)) = pure (count + 1)
+        try (Streaming.fold_ conn rows (0 :: Int) step) >>= \case
+          Left SQLError{sqlErrorMessage} -> assertBool (Text.unpack sqlErrorMessage) ("maximum recursion depth" `Text.isInfixOf` sqlErrorMessage)
+          Right count -> assertFailure ("expected the error of the VARIANT reader, got " <> show count <> " rows")
+        (query_ conn "SELECT 42" :: IO [Only Int]) >>= (@?= [Only 42])
     , testCase "ENUM labels read as the cast to VARCHAR in each chunk, execution, list, and map key" $ withConnectionWithConfig ":memory:" [("threads", "1")] \conn ->
         -- 5000 rows are three chunks. Each row has another label of a
         -- dictionary of 16-bit or 32-bit indexes. See Note [ENUM labels] in

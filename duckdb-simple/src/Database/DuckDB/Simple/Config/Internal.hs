@@ -20,7 +20,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Database.DuckDB.Simple.Callback (targetCastFactory)
 import Database.DuckDB.Simple.FromField (FieldValue)
-import Database.DuckDB.Simple.Materialize (callbackReadFactory, materializeValue, readCallbackVariant)
+import Database.DuckDB.Simple.Materialize (callbackReadFactory, materializeValue)
 import Database.DuckDB.Simple.Native
 import Database.DuckDB.Simple.V2.Config (registerCustomOptionWith)
 import Database.DuckDB.Simple.V2.Registration (
@@ -84,5 +84,5 @@ updateWithValue casts update info context = withContextFactory context \factory 
   bracket
     (output (c_duckdb_v2_custom_option_update_get_value info))
     destroyValue
-    (materializeValue readCallbackVariant (callbackReadFactory casts factory))
+    (materializeValue (callbackReadFactory casts factory))
     >>= update

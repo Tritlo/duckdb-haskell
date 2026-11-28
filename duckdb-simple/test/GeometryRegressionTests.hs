@@ -506,8 +506,8 @@ tests =
           (query conn "SELECT ?" (Only (nullShape "OGC:CRS84"))) >>= (@?= [Only (nullShape "OGC:CRS84")])
           (query_ conn "SELECT 42::VARIANT" :: IO [Only Variant]) >>= (@?= [Only (Variant (FieldInt32 42))])
           countQueries crsQuery >>= (@?= 0)
-          -- The log records metadata preparation and execution on the helper connection.
-          countQueries "variant_typeof" >>= (@?= 2)
+          -- A VARIANT read runs no SQL. See Note [VARIANT decoding].
+          countQueries "variant_typeof" >>= (@?= 0)
     , testCase "a custom CRS resolves at bind time and a VARIANT read runs no CRS query" $
         withLoggedInstance \inst countQueries -> withConnectionOn inst \conn -> do
           countQueries crsQuery >>= (@?= 0)

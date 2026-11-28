@@ -553,13 +553,6 @@ Thus a value of a user cannot change the statement. These are the statements:
 - queryGeometryType in "Database.DuckDB.Simple.V2.LogicalRep": a constant
   SELECT with a fixed WKB literal and one parameter for the CRS name.
 
-- metadataStatement in "Database.DuckDB.Simple.VariantCodec": a constant
-  SELECT. The list of VARIANT values is a parameter.
-
-- extractionStatement in "Database.DuckDB.Simple.VariantCodec": a SELECT with
-  one placeholder for each object key. The library makes the placeholders from
-  the number of keys. The list of VARIANT values and each key are parameters.
-
 - deleteFunction in "Database.DuckDB.Simple.Function": DROP FUNCTION IF EXISTS.
   This statement is the exception. DROP FUNCTION takes no parameter for the
   name of the function, so the name goes into the text. The library parses the

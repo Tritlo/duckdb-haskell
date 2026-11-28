@@ -63,7 +63,6 @@ module Database.DuckDB.Simple.Internal (
   withConnectionLock,
   withResultWindow,
   instanceCastFactory,
-  readConnectionVariant,
   withStatementHandle,
   withQueryText,
   withQueryError,
@@ -86,13 +85,11 @@ import Control.Concurrent (
   MVar,
   ThreadId,
   forkIO,
-  modifyMVarMasked,
   myThreadId,
   newEmptyMVar,
   newMVar,
   putMVar,
   readMVar,
-  swapMVar,
   takeMVar,
   threadDelay,
   tryReadMVar,
@@ -103,7 +100,6 @@ import Control.Exception (
   SomeException,
   allowInterrupt,
   bracket,
-  bracketOnError,
   bracket_,
   catch,
   finally,
@@ -129,11 +125,9 @@ import Database.DuckDB.Simple.CallbackMark (hasCallbackMark)
 import Database.DuckDB.Simple.Conversion (Conversion)
 import Database.DuckDB.Simple.FromField (FieldValue)
 import Database.DuckDB.Simple.LogicalRep (LogicalTypeRep)
-import Database.DuckDB.Simple.Materialize (prepareVariantReader)
 import Database.DuckDB.Simple.Native hiding (arraySizeReason, maxArraySize)
 import Database.DuckDB.Simple.TypeScope (TypeScope, closeTypeScope)
 import Database.DuckDB.Simple.V2.LogicalRep (logicalTypeToBaseRep)
-import Database.DuckDB.Simple.VariantCodec (VariantState, destroyVariantState, newVariantState, variantConnection)
 import Foreign.C.ConstPtr (ConstPtr (..))
 import Foreign.C.String (CString)
 import Foreign.C.Types (CChar)
@@ -349,7 +343,6 @@ data ConnectionState
   = ConnectionClosed
   | ConnectionOpen
       { connectionHandle :: DuckDBV2ConnectionHandle
-      , connectionDecoder :: MVar (Maybe VariantState)
       , connectionStatements :: Children StatementState
       , connectionReleaseParent :: IO ()
       }
@@ -597,9 +590,8 @@ createConnection parent@Instance{instanceState} options releaseParent = keepAliv
       InstanceOpen raw _ children -> pure (raw, children)
   raw <- output (c_duckdb_v2_connection_create rawInstance)
   flip onException (destroy c_duckdb_v2_connection_destroy raw) do
-    decoder <- newMVar Nothing
     statements <- newChildren
-    ref <- newIORef (ConnectionOpen raw decoder statements releaseParent)
+    ref <- newIORef (ConnectionOpen raw statements releaseParent)
     registerChild forkFinalizer (\case ConnectionOpen{} -> True; _ -> False) children ref (keepAlive parent (closeConnectionState False ref))
     Connection ref parent <$> newMVar () <*> newIORef Nothing <*> pure options
 
@@ -613,13 +605,10 @@ closeConnection Connection{connectionState} = closeConnectionState True connecti
 closeConnectionState :: Bool -> IORef ConnectionState -> IO ()
 closeConnectionState releaseParents ref = mask_ $ joinCleanup ref \case
   ConnectionClosed -> (ConnectionClosed, pure ())
-  ConnectionOpen{connectionHandle, connectionDecoder, connectionStatements, connectionReleaseParent} ->
+  ConnectionOpen{connectionHandle, connectionStatements, connectionReleaseParent} ->
     ( ConnectionClosed
     , cleanupAll
         [ closeChildren connectionStatements
-        , uninterruptibleMask_ do
-            decoder <- swapMVar connectionDecoder Nothing
-            forM_ decoder \state -> destroyVariantState state `finally` destroy c_duckdb_v2_connection_destroy (variantConnection state)
         , destroy c_duckdb_v2_connection_destroy connectionHandle
         , when releaseParents connectionReleaseParent
         ]
@@ -1003,38 +992,6 @@ withResultWindow conn@Connection{connectionWindow} release action =
   withConnectionLock conn . runInterruptible conn release $ do
     self <- myThreadId
     bracket_ (writeIORef connectionWindow (Just self)) (writeIORef connectionWindow Nothing) action
-
-{- Note [Concurrent VARIANT decoding]
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-DuckDB permits one active result per connection. The VARIANT decoder runs SQL
-while a caller can still be streaming rows, so it needs its own connection.
-Each caller opens one helper on its instance at the first VARIANT read and
-reuses the helper's prepared statements. Two callers on the same instance can
-therefore decode in parallel.
-
-The decoder mutates its statements and cast types while it copies a vector.
-The MVar gives one thread exclusive use until the copy finishes. Closing the
-caller takes the same MVar before destroying the decoder and its helper.
-A reader that finds the slot empty checks that the caller is still open under
-the lock. This prevents it from opening a new helper after close.
--}
-
--- | Copy a VARIANT vector with this connection's decoder. See
--- Note [Concurrent VARIANT decoding].
-readConnectionVariant :: Connection -> DuckDBV2VectorHandle -> IO (Int -> IO FieldValue)
-readConnectionVariant owner@Connection{connectionState, connectionInstance} vector = keepAlive owner $ mask \restore -> do
-  readIORef connectionState >>= \case
-    ConnectionClosed -> throwIO connectionClosedError
-    ConnectionOpen{connectionDecoder} -> do
-      outcome <- modifyMVarMasked connectionDecoder \current -> do
-        state <- case current of
-          Just state -> pure state
-          Nothing -> withConnectionHandle owner \_ -> withOpenInstance connectionInstance \raw casts ->
-            bracketOnError (output (c_duckdb_v2_connection_create raw)) (destroy c_duckdb_v2_connection_destroy) \helper ->
-              newVariantState helper casts
-        result <- try (restore (prepareVariantReader state vector))
-        pure (Just state, result)
-      either (throwIO :: SomeException -> IO a) pure outcome
 
 -- | Borrow a live prepared statement handle.
 withStatementHandle :: Statement -> (DuckDBV2PreparedStatementHandle -> IO a) -> IO a

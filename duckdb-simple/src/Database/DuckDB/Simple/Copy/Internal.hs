@@ -43,17 +43,14 @@ import qualified Data.Text as Text
 import Data.Void (Void)
 import Database.DuckDB.Simple.Callback (attachOpaque, ignoreCallbackExceptions, readCallbackState, targetCastFactory, transferCallbackState)
 import Database.DuckDB.Simple.FromField (Field (..), FieldValue)
-import Database.DuckDB.Simple.Internal (Connection, withDatabaseHandle)
+import Database.DuckDB.Simple.Internal (Connection)
 import Database.DuckDB.Simple.Materialize (
   FallbackReaders (..),
   ReadFactory,
-  VectorReader,
   callbackReadFactory,
-  prepareGeometryReader,
+  fallbackReaders,
   prepareVectorReader,
-  readCallbackVariant,
   readFactoryHandle,
-  readInstanceVariant,
  )
 import Database.DuckDB.Simple.Native
 import Database.DuckDB.Simple.TypeScope (scopedTypeRep, withTypeScope)
@@ -68,7 +65,6 @@ import Database.DuckDB.Simple.V2.Copy (
   registerCopyFunctionWith,
   registerMultiFileFunctionWith,
  )
-import Database.DuckDB.Simple.V2.LogicalRep (logicalTypeToRep)
 import Foreign.C.ConstPtr (ConstPtr (..))
 import Foreign.Marshal.Array (withArray)
 import Foreign.Ptr (FunPtr, Ptr, castFunPtr, castPtr, nullPtr)
@@ -125,8 +121,7 @@ registerCopyToFunctionOn
 registerCopyToFunctionOn target name bindFn initFn sinkFn finalizeFn = do
   checkCopyName name
   casts <- targetCastFactory target
-  withVariantReader target \readVariant ->
-    registerCopyOn target name (Just (copyToSide casts readVariant bindFn initFn sinkFn finalizeFn)) Nothing
+  registerCopyOn target name (Just (copyToSide casts bindFn initFn sinkFn finalizeFn)) Nothing
 
 -- | Check the format name and register the native callbacks of each side.
 registerCopyOn :: RegistrationTarget -> Text -> Maybe CopyToCallbacks -> Maybe CopyFromCallbacks -> IO ()
@@ -143,25 +138,17 @@ registerCopyOn target name to from = do
 checkCopyName :: Text -> IO ()
 checkCopyName name = when (Text.null name || Text.any (== '\0') name) $ throwInvalidArgument "invalid copy function name"
 
--- | Use the host instance for a connection's COPY TO and a private one for an extension.
-withVariantReader :: RegistrationTarget -> (VectorReader -> IO a) -> IO a
-withVariantReader target action = case target of
-  -- A catalog-owned callback must not keep the managed instance alive.
-  ConnectionTarget connection -> withDatabaseHandle connection (action . readInstanceVariant)
-  ExtensionTarget _ _ -> action readCallbackVariant
-
 -- | The native COPY TO callbacks of the row-oriented functions. The first
 -- argument is the factory of 'targetCastFactory'.
 copyToSide
   :: forall bindState globalState
    . Maybe DuckDBV2FactoryHandle
-  -> VectorReader
   -> (CopyBindInfo -> IO bindState)
   -> (CopyInitInfo bindState -> IO globalState)
   -> (CopySinkInfo bindState globalState -> [[Field]] -> IO ())
   -> (CopyFinalizeInfo bindState globalState -> IO ())
   -> CopyToCallbacks
-copyToSide casts readVariant bindFn initFn sinkFn finalizeFn =
+copyToSide casts bindFn initFn sinkFn finalizeFn =
   (copyToCallbacks batch flush)
     { copyToBindCallback = Just bind
     , copyToInitCallback = Just initialize
@@ -188,7 +175,7 @@ copyToSide casts readVariant bindFn initFn sinkFn finalizeFn =
         bracket
           (output (c_duckdb_v2_copy_to_batch_take_input info))
           (destroy c_duckdb_v2_column_data_collection_destroy)
-          (materializeCollection (callbackReadFactory casts factory) readVariant types)
+          (materializeCollection (callbackReadFactory casts factory) types)
       transferCallbackState (attachOpaque (c_duckdb_v2_copy_to_batch_set_batch_data info)) rows
     flush info context = withTypeScope \scope -> withContextFactory context \factory -> do
       (state, types) <- readCallbackState (c_duckdb_v2_copy_to_flush_get_bind_data info)
@@ -228,10 +215,10 @@ copyBindingDestructor :: DuckDBV2OpaqueDestroyFn
 copyBindingDestructor = DuckDBV2OpaqueDestroyFn (castFunPtr copyBindingDestructorAddress)
 
 -- | Copy each scanned chunk before the scan invalidates its borrowed buffers.
--- The factory makes the chunk and reads GEOMETRY.
+-- The factory makes the chunk and reads VARIANT and GEOMETRY.
 materializeCollection
-  :: ReadFactory -> VectorReader -> [DuckDBV2LogicalTypeHandle] -> DuckDBV2ColumnDataCollectionHandle -> IO [[FieldValue]]
-materializeCollection readFactory readVariant types collection =
+  :: ReadFactory -> [DuckDBV2LogicalTypeHandle] -> DuckDBV2ColumnDataCollectionHandle -> IO [[FieldValue]]
+materializeCollection readFactory types collection =
   withArray types \typePtr ->
     bracket
       (output (c_duckdb_v2_data_chunk_create (readFactoryHandle readFactory) (ConstPtr typePtr) (fromIntegral (length types))))
@@ -252,7 +239,7 @@ materializeCollection readFactory readVariant types collection =
                         else do
                           rows <-
                             materializeChunkRows
-                              (FallbackReaders (logicalTypeToRep (readFactoryHandle readFactory)) readVariant (prepareGeometryReader readFactory))
+                              (fallbackReaders readFactory)
                               chunk
                           loop (rows : groups)
                 in  loop []
@@ -361,8 +348,7 @@ registerCopyFunctionOn
 registerCopyFunctionOn target name (CopyTo bindFn initFn sinkFn finalizeFn) readRows = do
   checkCopyName name
   casts <- targetCastFactory target
-  withVariantReader target \readVariant ->
-    registerCopyOn target name (Just (copyToSide casts readVariant bindFn initFn sinkFn finalizeFn)) (Just (copyFromSide name readRows))
+  registerCopyOn target name (Just (copyToSide casts bindFn initFn sinkFn finalizeFn)) (Just (copyFromSide name readRows))
 
 -- | Options supplied to DuckDB's multi-file wrapper.
 data MultiFileOptions = MultiFileOptions

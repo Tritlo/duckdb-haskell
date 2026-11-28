@@ -17,6 +17,11 @@ for the upgrade instructions.
   field names. Their info handles are the data source handles of DuckDB 2.1,
   for example `DuckDBV2DataSourceExecInfoHandle`, and their accessors are
   `c_duckdb_v2_data_source_*`. The library registers them on a data source.
+- Read VARIANT values with `duckdb_v2_value_variant_to_value`. The reader runs
+  no SQL and needs no helper connection or private instance, so session
+  settings and macros do not change a read. The `Variant` payload keeps its
+  form. DuckDB 2.1 converts a VARIANT of at most 127 nested levels below its
+  root, and raises an Invalid Input Error for a deeper value.
 - `logicalTypeSQL` gives a collated VARCHAR as DuckDB 2.1 does, for example
   `VARCHAR('nocase')`, and quotes the four new keywords of DuckDB 2.1.
 

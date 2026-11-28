@@ -105,7 +105,7 @@ valid. The direct `query_` and `execute_` paths support statements that expand
 during parsing, including dynamic PIVOT. Prepared dynamic PIVOT supports
 repeated execution with a changing schema. It does not support parameters or a
 cacheable plan. Read its schema after execution starts. VARIANT decoding uses
-SQL metadata and native casts on a helper connection. An unknown custom
+`duckdb_v2_value_variant_to_value` and runs no SQL. An unknown custom
 GEOMETRY CRS label uses a helper SQL query when a parameter needs its type.
 GEOMETRY results use a native cast to BLOB. Native GEOMETRY collections require
 the same Z/M dimensions on every member, including empty members. The standalone WKB codec
@@ -1300,18 +1300,12 @@ value and cast it in SQL, as in `?::VARIANT`.
 A `Variant` result reads only a value that a VARIANT can hold: note 13 of
 [Types](#types) gives the shapes, and the refusal of a JSON type.
 
-For query results the library uses a separate helper connection for VARIANT decoder metadata.
-It caches one prepared VARIANT metadata statement and the types for VARIANT
-casts. It batches VARIANT metadata queries. It constructs VARIANT types
-directly through the native factory. This preserves an explicit stream on the
-caller's connection. The helper connection has the settings of the database,
-not the caller's session settings. Metadata preparation needs an expression
-depth of 11. A GLOBAL `max_expression_depth` below 11 fails preparation with a
-Binder Error, including preparation for a connection's COPY TO. Extension COPY TO
-and typed callback arguments use an independent instance with default expression
-depth. A prepared plan on a query helper can remain
-usable after the limit is lowered. The query for unusual object keys still
-binds on each execution and can fail at a lower limit.
+The library reads each VARIANT value with `duckdb_v2_value_variant_to_value`,
+which gives the stored value with its own type. It runs no SQL, so session
+settings, macros, and an open stream on the connection do not change the
+result. Callback arguments and COPY TO rows use the same reader. DuckDB 2.1
+converts a VARIANT of at most 127 nested levels below its root. A deeper
+value raises an Invalid Input Error.
 
 New DuckDB 2.0 databases use storage format 2.0, which supports VARIANT columns.
 The library does not change an existing database's storage compatibility
@@ -1639,14 +1633,12 @@ DuckDB threads wait for each other only when they change the same stripe.
 for each aggregate that `createAggregate` registers through the connection.
 The default is `defaultAggregateStripes`, 64. No result depends on the number.
 
-Scalar and aggregate registrations create a private helper instance when an
-argument needs VARIANT decoding. In a loadable extension, this helper also
-supplies the factory for type metadata, GEOMETRY reads, and aggregate result
-encoders. The registration shares the instance
-across queries until the last native callback owner releases it. Each VARIANT
-vector uses a separate connection and decoder state. The helper uses
-`threads=1` and `async_threads=0`, with no background worker pool. A registration
-on a connection uses its existing instance for type metadata and GEOMETRY reads.
+In a loadable extension, scalar and aggregate registrations create a private
+helper instance on demand. It supplies the factory for type metadata, VARIANT
+and GEOMETRY reads, and aggregate result encoders. The registration shares the
+instance across queries until the last native callback owner releases it. The
+helper uses `threads=1` and `async_threads=0`, with no background worker pool.
+A registration on a connection uses its existing instance for these reads.
 
 `createTableFunction` registers a table function that gives its rows as a
 list. DuckDB reads only the columns that the query uses, also in `WHERE` and
@@ -1669,11 +1661,8 @@ The type of a column, a parameter, or an aggregate argument comes from
 for a `SizedArray`, records, sum types, and `StructValue`, `TupleValue`, and
 `UnionValue`. Arguments use the same conversion as query results.
 
-The decoder uses SQL to inspect VARIANT values. For callback arguments it
-copies the rows into a private DuckDB instance. The helper has no access to
-the host's catalog, settings, or registered casts. A concrete SQL argument type
-avoids this work when all rows have a known type. A decoding error fails the
-calling statement under the usual callback error rules.
+A VARIANT argument decodes as a VARIANT result does. A decoding error fails
+the calling statement under the usual callback error rules.
 
 `registerReplacementScan` gives the parts of an unknown table name to the
 function. The function can give a SELECT statement that DuckDB reads instead.

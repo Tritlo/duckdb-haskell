@@ -224,15 +224,10 @@ tests =
             sqlErrorType err @?= Just ErrorInputInvalid
             sqlErrorMessage err @?= "duckdb-simple: VARIANT objects need unique keys"
           Right _ -> assertFailure "expected the unique key check to reject two empty keys"
-    , testCase "metadata conversion recovers after preparation failure and ignores shadowing macros" $ withConnection ":memory:" \conn -> do
+    , testCase "a VARIANT read runs no SQL, so settings and shadowing macros do not change it" $ withConnection ":memory:" \conn -> do
         void (execute_ conn "SET GLOBAL max_expression_depth = 10")
-        failed <- try (query_ conn "SELECT 42::VARIANT" :: IO [Only Variant])
-        void (execute_ conn "SET GLOBAL max_expression_depth = 1000")
-        case failed of
-          Left SQLError{sqlErrorType} -> sqlErrorType @?= Just ErrorQueryBinder
-          Right _ -> assertFailure "expected the metadata preparation depth error"
-        -- The connection keeps the prepared metadata statement of the first successful decode.
         (query_ conn "SELECT {'a': 42::TINYINT}::VARIANT" :: IO [Only Variant]) >>= (@?= [Only (Variant (variantObject [("a", FieldInt8 42)]))])
+        void (execute_ conn "SET GLOBAL max_expression_depth = 1000")
         void (execute_ conn "CREATE MACRO variant_typeof(x) AS 'VARCHAR'")
         void (execute_ conn "CREATE MACRO list_transform(x,y) AS [42]")
         void (execute_ conn "CREATE MACRO variant_keys(x) AS ['wrong']")

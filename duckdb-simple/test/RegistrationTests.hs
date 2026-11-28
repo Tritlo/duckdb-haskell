@@ -58,6 +58,7 @@ registrationTests =
     , testCase "aggregate grouped and window execution" testAggregate
     , testCase "aggregate registration cleanup follows callback ownership" testAggregateCleanup
     , testCase "table state and typed default parameter" testTable
+    , testCase "a table function reports plan text and scan metrics" testTablePlanAndMetrics
     , testCase "custom type and normal and try cast" testCast
     , testCase "a composite value with a member of a custom type binds with no registered cast" testCastAliasMembers
     , testCase "a second cast for the same pair of types has no effect" testCastSecond
@@ -348,6 +349,14 @@ testMetrics = withConnection ":memory:" \connection -> do
         , Just value <- [lookup "operator.intermediate_rows" (Metrics.metricsValues node)]
         ]
   scanRows @?= [FieldWord64 10]
+  -- The rendered profile names the query and has the format that the call asks for.
+  json <- Metrics.profilingInformation connection "json"
+  assertBool (Text.unpack json) ("{" `Text.isPrefixOf` Text.strip json && "sum(i)" `Text.isInfixOf` json)
+  tree <- Metrics.profilingInformation connection ""
+  assertBool (Text.unpack tree) ("RANGE" `Text.isInfixOf` tree)
+  try (Metrics.profilingInformation connection "no_such_format") >>= \case
+    Left err -> sqlErrorType err @?= Just ErrorInputInvalid
+    Right text -> assertFailure ("expected an unknown format error, got " <> Text.unpack text)
   Metrics.enableProfiling connection False
   query_ connection "SELECT 2::BIGINT" >>= (@?= [Only (2 :: Int64)])
   empty <- Metrics.queryMetrics connection
@@ -470,6 +479,26 @@ testTable = withConnection ":memory:" \connection -> do
   R.registerTableFunction connection "managed_scan" [count] tableDefinition
   query_ connection "SELECT amount FROM managed_scan()" >>= (@?= map Only ([42, 43, 44] :: [Int64]))
   query_ connection "SELECT amount FROM managed_scan(count := 1)" >>= (@?= [Only (42 :: Int64)])
+
+testTablePlanAndMetrics :: Assertion
+testTablePlanAndMetrics = withConnection ":memory:" \connection -> do
+  let report info = do
+        amount <- R.getCallbackState (c_duckdb_v2_table_function_to_string_get_bind_data info) :: IO Int64
+        R.withText "Rows" \key keyLength -> R.withText (Text.pack (show amount)) \value valueLength ->
+          R.checked (c_duckdb_v2_table_function_to_string_set info key keyLength value valueLength)
+      metrics info _ = R.withText "operator.rows_scanned" \name nameLength ->
+        R.checked (c_duckdb_v2_data_source_metrics_set info name nameLength 7)
+      callbacks = tableDefinition{R.tableToStringCallback = Just report, R.tableMetricsCallback = Just metrics}
+  R.registerTableFunction connection "managed_explained" [R.parameter "count" bigint] callbacks
+  plan <- query_ connection "EXPLAIN SELECT amount FROM managed_explained(5)" :: IO [(Text, Text)]
+  assertBool (show plan) (any (\(_, text) -> "Rows" `Text.isInfixOf` text && "5" `Text.isInfixOf` text) plan)
+  Metrics.enableProfiling connection True
+  query_ connection "SELECT amount FROM managed_explained(2)" >>= (@?= map Only ([42, 43] :: [Int64]))
+  snapshot <- Metrics.queryMetrics connection
+  let scanned = [value | node <- nodes snapshot, Just value <- [lookup "operator.rows_scanned" (Metrics.metricsValues node)]]
+  assertBool (show scanned) (FieldWord64 7 `elem` scanned)
+  where
+    nodes node = node : concatMap nodes (Metrics.metricsChildren node)
 
 testCast :: Assertion
 testCast = withConnection ":memory:" \connection -> do

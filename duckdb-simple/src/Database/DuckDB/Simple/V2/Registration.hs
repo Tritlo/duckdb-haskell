@@ -256,12 +256,18 @@ data TableCallbacks = TableCallbacks
   , tablePartitioningCallback :: Maybe (ContextCallback DuckDBV2TableFunctionPartitioningInfoHandle)
   , tableClaimBatchCallback :: Maybe (ContextCallback DuckDBV2DataSourceClaimBatchInfoHandle)
   , tableGetBindInfoCallback :: Maybe (ContextCallback DuckDBV2TableFunctionGetBindInfoInfoHandle)
+  , tableToStringCallback :: Maybe (DuckDBV2TableFunctionToStringInfoHandle -> IO ())
+  -- ^ Report the key-value pairs that a query plan shows for the scan, for
+  -- example in EXPLAIN. DuckDB can call it concurrently with the same bind data.
+  , tableMetricsCallback :: Maybe (ContextCallback DuckDBV2DataSourceMetricsInfoHandle)
+  -- ^ Report the operator metrics of the scan when DuckDB collects them, for
+  -- example with profiling.
   , tableProjectionPushdown :: Bool
   }
 
 -- | Use bind and exec callbacks. Disable optional callbacks and projection pushdown.
 tableCallbacks :: BindCallback DuckDBV2TableFunctionBindInfoHandle -> ContextCallback DuckDBV2DataSourceExecInfoHandle -> TableCallbacks
-tableCallbacks bind execute = TableCallbacks bind Nothing Nothing execute Nothing Nothing Nothing Nothing Nothing Nothing False
+tableCallbacks bind execute = TableCallbacks bind Nothing Nothing execute Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
 
 -- | Register an advanced scalar function on the connection's database.
 -- Set an ANY return type only when the resolve-types callback supplies a concrete type.
@@ -731,6 +737,18 @@ registerTableFunctionWithOptionalStats target configure stats callbacks =
                     DuckDBV2TableFunctionGetBindInfoCallbackFn
                     (DuckDBV2TableFunctionGetBindInfoCallbackFn_Aux (guardContext callback))
                     (c_duckdb_v2_table_function_set_get_bind_info_callback function)
+              , installOptional (tableToStringCallback callbacks) $ \callback ->
+                  install
+                    allocate
+                    DuckDBV2TableFunctionToStringCallbackFn
+                    (DuckDBV2TableFunctionToStringCallbackFn_Aux \info err -> runCallback err (callback info))
+                    (c_duckdb_v2_table_function_set_to_string_callback function)
+              , installOptional (tableMetricsCallback callbacks) $ \callback ->
+                  install
+                    allocate
+                    DuckDBV2DataSourceMetricsCallbackFn
+                    (DuckDBV2DataSourceMetricsCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_data_source_set_metrics_callback source)
               , installOptional stats $ \callback ->
                   install
                     allocate

@@ -22,6 +22,12 @@ for the upgrade instructions.
   settings and macros do not change a read. The `Variant` payload keeps its
   form. DuckDB 2.1 converts a VARIANT of at most 127 nested levels below its
   root, and raises an Invalid Input Error for a deeper value.
+- Add `profilingInformation` to `Database.DuckDB.Simple.QueryMetrics`. It
+  renders the last profile as the profiler of DuckDB prints it, for example as
+  JSON or as a query tree.
+- `TableCallbacks` has two optional fields: `tableToStringCallback` reports
+  the key-value pairs that EXPLAIN shows for the scan, and
+  `tableMetricsCallback` reports the operator metrics of the scan.
 - `logicalTypeSQL` gives a collated VARCHAR as DuckDB 2.1 does, for example
   `VARCHAR('nocase')`, and quotes the four new keywords of DuckDB 2.1.
 

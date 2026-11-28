@@ -128,6 +128,7 @@ typedRegistrationTests =
     , testCase "a newtype with a sized ARRAY type text declares an ARRAY in each position" testSizedArray
     , testCase "record field outside the range of its declared type" testRecordFieldRange
     , testCase "a collation compares and sorts by the result of its function" testCollation
+    , testCase "a table in-out function gives rows for each row of its table" testTableInOut
     , testCase "table function runs one time for each scan" testTableRuns
     , -- A defect can make the scan run without end. Then the time limit fails
       -- the case. The limit is long, because the suite also runs under Valgrind.
@@ -2033,3 +2034,17 @@ testCollation = withConnection ":memory:" \conn -> do
   query_ conn "SELECT s FROM (VALUES ('b'), ('A'), ('c')) t(s) ORDER BY s COLLATE haskell_ci" >>= (@?= map Only ["A", "b", "c" :: Text])
   query_ conn "SELECT 'ABC' COLLATE nfc.haskell_ci_combinable = 'abc'" >>= (@?= [Only True])
   assertSqlError "" (query_ conn "SELECT 'ABC' COLLATE nfc.haskell_ci = 'abc'" :: IO [Only Bool])
+
+-- | A table in-out function converts each input row and writes its result
+-- rows over as many output chunks as they need.
+testTableInOut :: Assertion
+testTableInOut = withConnection ":memory:" \conn -> do
+  createTableInOutFunction conn "haskell_repeat" ["word", "n"] \(word, times) ->
+    pure [(word :: Text, index) | index <- [1 .. times :: Int64]]
+  query_ conn "SELECT word, n FROM haskell_repeat((SELECT * FROM (VALUES ('a', 2::BIGINT), ('b', 1::BIGINT)) t(w, k))) ORDER BY ALL"
+    >>= (@?= [("a" :: Text, 1 :: Int64), ("a", 2), ("b", 1)])
+  -- One input row gives more rows than an output chunk holds.
+  query_ conn "SELECT count(*), sum(n) FROM haskell_repeat((SELECT 'x', 5000::BIGINT))" >>= (@?= [(5000 :: Int64, 12502500 :: Int64)])
+  -- The table has more rows than one input chunk.
+  query_ conn "SELECT count(*) FROM haskell_repeat((SELECT 'x', 1::BIGINT FROM range(10000)))" >>= (@?= [Only (10000 :: Int64)])
+  assertSqlError "haskell_repeat" (query_ conn "SELECT * FROM haskell_repeat((SELECT 'x', 'not a number'))" :: IO [(Text, Int64)])

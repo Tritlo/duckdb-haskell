@@ -10,6 +10,7 @@ module Database.DuckDB.Simple.Callback (
   RegistrationTarget (..),
   withRegistrationFactory,
   withDataSource,
+  withOperator,
   targetCastFactory,
   checkTargetThreads,
   checkQueryThreads,
@@ -67,6 +68,13 @@ withRegistrationFactory target action = case target of
 withDataSource :: RegistrationTarget -> (DuckDBV2DataSourceHandle -> IO a) -> IO a
 withDataSource target action = withRegistrationFactory target \factory ->
   bracket (output (c_duckdb_v2_data_source_create factory)) (destroy c_duckdb_v2_data_source_destroy) action
+
+-- | Create an operator with the factory of a target. A table in-out function
+-- runs it. The function keeps a copy of the operator, so the action destroys
+-- the operator when it returns.
+withOperator :: RegistrationTarget -> (DuckDBV2OperatorHandle -> IO a) -> IO a
+withOperator target action = withRegistrationFactory target \factory ->
+  bracket (output (c_duckdb_v2_operator_create factory)) (destroy c_duckdb_v2_operator_destroy) action
 
 -- | The factory for the casts that the library runs in the callbacks of a
 -- target. A connection target gives the factory of its instance. An extension

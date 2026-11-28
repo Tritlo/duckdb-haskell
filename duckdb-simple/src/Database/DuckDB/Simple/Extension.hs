@@ -90,6 +90,7 @@ module Database.DuckDB.Simple.Extension (
   registerCustomType,
   registerMultiFileFunction,
   createTableFunction,
+  createTableInOutFunction,
   createAggregate,
   MacroFunctionType (..),
   registerMacroFunction,
@@ -126,7 +127,7 @@ import Database.DuckDB.Simple.Pragma.Internal (PragmaCallback)
 import qualified Database.DuckDB.Simple.Pragma.Internal as Pragma
 import Database.DuckDB.Simple.Typed (Replacement, TypedRow, replacementScanCallback)
 import Database.DuckDB.Simple.Typed.Aggregate (Aggregate, createAggregateOn)
-import Database.DuckDB.Simple.Typed.Table (createTableFunctionOn)
+import Database.DuckDB.Simple.Typed.Table (createTableFunctionOn, createTableInOutFunctionOn)
 import Database.DuckDB.Simple.V2.Registration (
   FunctionParameter,
   FunctionSignature (..),
@@ -202,6 +203,11 @@ registerMultiFileFunction = registerMultiFileFunctionOn . extensionTarget
 -- 'Database.DuckDB.Simple.Function.createTableFunction' apply.
 createTableFunction :: (FromRow params, TypedRow params, TypedRow row) => Extension -> Text -> [Text] -> (params -> IO [row]) -> IO ()
 createTableFunction = createTableFunctionOn . extensionTarget
+
+-- | Register a typed table in-out function with the loading DuckDB host. The
+-- rules of 'Database.DuckDB.Simple.Function.createTableInOutFunction' apply.
+createTableInOutFunction :: (FromRow input, TypedRow row) => Extension -> Text -> [Text] -> (input -> IO [row]) -> IO ()
+createTableInOutFunction = createTableInOutFunctionOn . extensionTarget
 
 -- | Register an aggregate function with the loading DuckDB host. The rules of
 -- 'Database.DuckDB.Simple.Function.createAggregate' apply. SQL type declarations

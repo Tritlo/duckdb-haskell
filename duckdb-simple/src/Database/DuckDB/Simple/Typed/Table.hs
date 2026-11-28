@@ -1,4 +1,5 @@
 {-# LANGUAGE BlockArguments #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -12,22 +13,25 @@
 -- list to DuckDB one output chunk at a time. See Note [Row lists of typed scans].
 module Database.DuckDB.Simple.Typed.Table (
   createTableFunctionOn,
+  createTableInOutFunctionOn,
   writeRows,
 ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar)
 import Control.Exception (bracket, throwIO)
 import Control.Monad (forM, forM_, when, zipWithM_)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Database.DuckDB.Simple.Callback (attachOpaque, readCallbackState, targetCastFactory, transferCallbackState)
 import Database.DuckDB.Simple.Conversion (runConversion)
+import Database.DuckDB.Simple.FromField (Field (..))
 import Database.DuckDB.Simple.FromRow (FromRow (..), parseRow)
-import Database.DuckDB.Simple.Materialize (ReadFactory, callbackReadFactory)
+import Database.DuckDB.Simple.Materialize (ReadFactory, callbackReadFactory, fallbackReaders, prepareVectorReader, readFactoryHandle)
 import Database.DuckDB.Simple.Native
 import Database.DuckDB.Simple.Ok (Ok (..))
-import Database.DuckDB.Simple.TypeScope (TypeScope, withTypeScope)
+import Database.DuckDB.Simple.TypeScope (TypeScope, scopedTypeRep, withTypeScope)
 import Database.DuckDB.Simple.Typed (
   ColumnValue (..),
   TypedRow (..),
@@ -38,10 +42,13 @@ import Database.DuckDB.Simple.Typed (
   rowDeclarations,
  )
 import Database.DuckDB.Simple.V2.Registration (
+  OperatorCallbacks (..),
   RegistrationTarget,
   TableCallbacks (..),
   configureFunctionSignature,
+  operatorCallbacks,
   registerTableFunctionWith,
+  registerTableInOutFunctionWith,
   tableCallbacks,
   withRegistrationFactory,
   withTypeDeclaration,
@@ -143,6 +150,85 @@ createTableFunctionOn target name columns function = do
       -- The lock gives each row to one call only. See
       -- Note [Row lists of typed scans].
       modifyMVar_ remaining (writeRows factory chunk selected)
+
+-- | Register a typed table in-out function. The function takes a table as its
+-- argument, written as a subquery, as in @SELECT * FROM f((SELECT a, b FROM t))@.
+-- It gives the rows of the result for each row of the table, in the order of the
+-- input rows. 'FromRow' of @input@ converts each row of the table, by position.
+-- A row that does not convert is an SQL error that names the function. A NULL
+-- value converts only to a @Maybe@ field. The list of names gives the names of
+-- the result columns, and 'TypedRow' of @row@ gives their types, as for
+-- 'createTableFunctionOn'.
+--
+-- DuckDB gives the table to the function one chunk at a time, possibly on
+-- several threads. The function runs one time for each row of the table. The
+-- library writes the result rows of a chunk to output chunks, so the rows of
+-- one input row can fill more than one output chunk. See
+-- Note [Row lists of typed scans].
+createTableInOutFunctionOn
+  :: forall input row. (FromRow input, TypedRow row) => RegistrationTarget -> Text -> [Text] -> (input -> IO [row]) -> IO ()
+createTableInOutFunctionOn target name columns function = do
+  when (Text.null name || Text.any (== '\0') name) $
+    throwInvalidArgument "table function name must be nonempty and must not contain NUL"
+  when (null columnDeclarations) $
+    throwInvalidArgument (name <> ": a table function must have at least one result column")
+  when (length columns /= length columnDeclarations) $
+    throwInvalidArgument (name <> ": " <> count columns <> " column names for " <> count columnDeclarations <> " result columns")
+  columnTypes <- rowDeclarations name (map ("column " <>) columns) columnDeclarations
+  casts <- targetCastFactory target
+  let configure tableFunction = withText name (\text textLength -> checked (c_duckdb_v2_table_function_set_name tableFunction text textLength))
+      bind input result context = withContextFactory context \factory -> do
+        inputCount <- output (c_duckdb_v2_table_function_bind_get_input_column_count result)
+        inputNames <- forM (indices inputCount) \index -> outputText (c_duckdb_v2_table_function_bind_get_input_column_name result index)
+        forM_ (zip columns columnTypes) \(column, dtype) ->
+          withTypeDeclaration factory dtype \logical ->
+            withText column \identifier identifierLength -> checked (c_duckdb_v2_table_function_bind_add_result_column result identifier identifierLength logical)
+        transferCallbackState (attachOpaque (c_duckdb_v2_function_bind_set_bind_data input)) inputNames
+      initialize info _ = do
+        pending <- newIORef Nothing :: IO (IORef (Maybe [row]))
+        transferCallbackState (attachOpaque (c_duckdb_v2_operator_init_local_set_local_state info)) pending
+      execute info context = withTypeScope \scope -> withContextFactory context \factory -> do
+        pending <- readCallbackState (c_duckdb_v2_operator_execute_get_local_state info) :: IO (IORef (Maybe [row]))
+        rows <-
+          readIORef pending >>= \case
+            Just rest -> pure rest
+            Nothing -> do
+              inputNames <- readCallbackState (c_duckdb_v2_operator_execute_get_bind_data info)
+              inputChunk <- output (c_duckdb_v2_operator_execute_get_input_chunk info)
+              records <- readInputRows scope (callbackReadFactory casts factory) inputNames inputChunk
+              concat <$> mapM function records
+        outputChunk <- output (c_duckdb_v2_operator_execute_get_output_chunk info)
+        rest <- writeRows factory outputChunk (take (length columnTypes) [0 ..]) rows
+        if null rest
+          then writeIORef pending Nothing
+          else do
+            writeIORef pending (Just rest)
+            checked (c_duckdb_v2_operator_execute_set_result info DuckDBV2OperatorResultHaveMoreOutput)
+  registerTableInOutFunctionWith
+    target
+    configure
+    (operatorCallbacks DuckDBV2TableOperatorInputTable bind execute){operatorInitLocalCallback = Just initialize}
+  where
+    count = Text.pack . show . length
+    columnDeclarations = rowColumnDeclarations (Proxy @row)
+    -- Convert each row of an input chunk with 'FromRow'.
+    readInputRows scope readFactory inputNames chunk = do
+      rowCount <- output (c_duckdb_v2_data_chunk_get_size chunk)
+      vectorCount <- output (c_duckdb_v2_data_chunk_get_vector_count chunk)
+      readers <- forM (zip [0 ..] (indices vectorCount)) \(position, index) -> do
+        vector <- output (c_duckdb_v2_data_chunk_get_vector chunk index)
+        readValue <- prepareVectorReader (fallbackReaders readFactory) vector
+        -- See Note [Scoped field types] in "Database.DuckDB.Simple.TypeScope".
+        columnType <- scopedTypeRep scope (pure (readFactoryHandle readFactory)) (output (c_duckdb_v2_vector_get_logical_type vector))
+        let columnName = case drop position inputNames of
+              columnName' : _ -> columnName'
+              [] -> argumentName position
+        pure \row -> (\value -> Field columnName position value columnType) <$> readValue row
+      forM (indices rowCount) \row -> do
+        fields <- mapM ($ fromIntegral row) readers
+        runConversion (parseRow fromRow fields) >>= \case
+          Ok record -> pure record
+          Errors failures -> throwIO (userError ("duckdb-simple: " <> Text.unpack name <> ": " <> conversionMessage failures))
 
 -- | Write the first rows of a list to the vectors of an output chunk. Return
 -- the rows that do not fit in the chunk. The function does not evaluate those

@@ -1657,6 +1657,19 @@ tableExample conn = do
   query_ conn "SELECT n, square FROM squares(3)" -- [(0, 0), (1, 1), (2, 4)]
 ```
 
+`createTableInOutFunction` registers a table in-out function. It takes a
+table, written as a subquery, and gives result rows for each row of the table.
+`FromRow` converts each input row by position. One input row can give any
+number of result rows.
+
+```haskell
+inOutExample :: Connection -> IO [(Text, Int64)]
+inOutExample conn = do
+  createTableInOutFunction conn "repeat_word" ["word", "n"] \(word, times) ->
+    pure [(word :: Text, n) | n <- [1 .. times :: Int64]]
+  query_ conn "SELECT word, n FROM repeat_word((SELECT 'a', 2::BIGINT))" -- [("a", 1), ("a", 2)]
+```
+
 The type of a column, a parameter, or an aggregate argument comes from
 `duckdbTypeDeclaration`: notes 8, 9, and 10 of [Types](#types) give the rule
 for a `SizedArray`, records, sum types, and `StructValue`, `TupleValue`, and

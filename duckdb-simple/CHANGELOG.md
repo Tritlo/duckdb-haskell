@@ -22,6 +22,10 @@ for the upgrade instructions.
   settings and macros do not change a read. The `Variant` payload keeps its
   form. DuckDB 2.1 converts a VARIANT of at most 127 nested levels below its
   root, and raises an Invalid Input Error for a deeper value.
+- Add table in-out functions. `createTableInOutFunction` registers a typed
+  function that takes a table, as in `f((SELECT ...))`, and gives result rows
+  for each of its rows. `Database.DuckDB.Simple.V2.Registration` adds
+  `OperatorCallbacks` and `registerTableInOutFunction` for the native operator.
 - Add `createCollation` to `Database.DuckDB.Simple`, `Function`, and
   `Extension`. It registers a Haskell function from text to text as a
   collation, which `COLLATE name` uses to compare and sort text.

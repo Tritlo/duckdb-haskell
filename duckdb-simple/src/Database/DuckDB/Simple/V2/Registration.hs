@@ -89,6 +89,8 @@ module Database.DuckDB.Simple.V2.Registration (
   aggregateCallbacks,
   TableCallbacks (..),
   tableCallbacks,
+  OperatorCallbacks (..),
+  operatorCallbacks,
   registerScalarFunction,
   registerScalarFunctionWith,
   registerScalarFunctionWithStats,
@@ -99,6 +101,8 @@ module Database.DuckDB.Simple.V2.Registration (
   registerTableFunction,
   registerTableFunctionWith,
   registerTableFunctionWithStats,
+  registerTableInOutFunction,
+  registerTableInOutFunctionWith,
   registerCast,
   registerCastWith,
   registerCustomType,
@@ -146,6 +150,7 @@ import Database.DuckDB.Simple.Callback (
   withCallbackResources,
   withCallbackResourcesFinally,
   withDataSource,
+  withOperator,
   withRegistrationFactory,
   withTarget,
  )
@@ -268,6 +273,34 @@ data TableCallbacks = TableCallbacks
 -- | Use bind and exec callbacks. Disable optional callbacks and projection pushdown.
 tableCallbacks :: BindCallback DuckDBV2TableFunctionBindInfoHandle -> ContextCallback DuckDBV2DataSourceExecInfoHandle -> TableCallbacks
 tableCallbacks bind execute = TableCallbacks bind Nothing Nothing execute Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
+
+-- | The callbacks of a table in-out function. An operator gives the rows of the
+-- function from an input, chunk by chunk. 'operatorInput' tells what the input
+-- is: the positional arguments of each call, or the rows of a table argument,
+-- as in @f((SELECT * FROM t))@. The bind callback declares the result columns,
+-- and it can read the input columns with
+-- @c_duckdb_v2_table_function_bind_get_input_column_count@ and the functions
+-- next to it. The execute callback writes the rows for one input chunk into the
+-- output chunk. It reports with @c_duckdb_v2_operator_execute_set_result@ when
+-- the output chunk is full before the input chunk is done. The finalize
+-- callback writes the rows that the operator held back. DuckDB rejects a
+-- finalize callback for an input of arguments.
+data OperatorCallbacks = OperatorCallbacks
+  { operatorInput :: DuckDBV2TableOperatorInput
+  , operatorBindCallback :: BindCallback DuckDBV2TableFunctionBindInfoHandle
+  , operatorInitGlobalCallback :: Maybe (ContextCallback DuckDBV2OperatorInitGlobalInfoHandle)
+  , operatorInitLocalCallback :: Maybe (ContextCallback DuckDBV2OperatorInitLocalInfoHandle)
+  , operatorExecuteCallback :: ContextCallback DuckDBV2OperatorExecuteInfoHandle
+  , operatorFinalizeCallback :: Maybe (ContextCallback DuckDBV2OperatorFinalizeInfoHandle)
+  }
+
+-- | Use an input, a bind callback, and an execute callback. Set no optional callback.
+operatorCallbacks
+  :: DuckDBV2TableOperatorInput
+  -> BindCallback DuckDBV2TableFunctionBindInfoHandle
+  -> ContextCallback DuckDBV2OperatorExecuteInfoHandle
+  -> OperatorCallbacks
+operatorCallbacks input bind execute = OperatorCallbacks input bind Nothing Nothing execute Nothing
 
 -- | Register an advanced scalar function on the connection's database.
 -- Set an ANY return type only when the resolve-types callback supplies a concrete type.
@@ -763,6 +796,74 @@ registerTableFunctionWithOptionalStats target configure stats callbacks =
           configure function
           installCallbacks
           checked (c_duckdb_v2_table_function_set_data_source function source)
+          register
+
+-- | Register a table in-out function. For an input of a table, the parameters
+-- can be named parameters only: DuckDB adds the table as the positional
+-- parameter.
+registerTableInOutFunction :: Connection -> Text -> [FunctionParameter] -> OperatorCallbacks -> IO ()
+registerTableInOutFunction connection name parameters callbacks = do
+  validateName name
+  withConnectionHandle connection \native -> withConnectionFactory native \factory ->
+    registerTableInOutFunctionWith
+      (ConnectionTarget connection)
+      ( \function -> do
+          withText name \text textLength -> checked (c_duckdb_v2_table_function_set_name function text textLength)
+          output (c_duckdb_v2_table_function_get_signature function) >>= configureFunctionSignature factory (FunctionSignature parameters Nothing)
+      )
+      callbacks
+
+-- | Configure and register a table in-out function on a connection or
+-- extension. The configuration action borrows the builder. Do not set callbacks
+-- or user data.
+registerTableInOutFunctionWith :: RegistrationTarget -> (DuckDBV2TableFunctionHandle -> IO ()) -> OperatorCallbacks -> IO ()
+registerTableInOutFunctionWith target configure callbacks =
+  withTarget
+    target
+    c_duckdb_v2_table_function_create
+    c_duckdb_v2_table_function_destroy
+    c_duckdb_v2_connection_register_table_function
+    c_duckdb_v2_extension_register_table_function
+    \function register -> withOperator target \operator ->
+      withCallbackResources
+        (checkTargetThreads target)
+        ( \allocate ->
+            installAll
+              [ install
+                  allocate
+                  DuckDBV2TableFunctionBindCallbackFn
+                  (DuckDBV2TableFunctionBindCallbackFn_Aux (guardBind (operatorBindCallback callbacks)))
+                  (c_duckdb_v2_table_function_set_bind_callback function)
+              , installOptional (operatorInitGlobalCallback callbacks) $ \callback ->
+                  install
+                    allocate
+                    DuckDBV2OperatorInitGlobalCallbackFn
+                    (DuckDBV2OperatorInitGlobalCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_operator_set_init_global_callback operator)
+              , installOptional (operatorInitLocalCallback callbacks) $ \callback ->
+                  install
+                    allocate
+                    DuckDBV2OperatorInitLocalCallbackFn
+                    (DuckDBV2OperatorInitLocalCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_operator_set_init_local_callback operator)
+              , install
+                  allocate
+                  DuckDBV2OperatorExecuteCallbackFn
+                  (DuckDBV2OperatorExecuteCallbackFn_Aux (guardContext (operatorExecuteCallback callbacks)))
+                  (c_duckdb_v2_operator_set_execute_callback operator)
+              , installOptional (operatorFinalizeCallback callbacks) $ \callback ->
+                  install
+                    allocate
+                    DuckDBV2OperatorFinalizeCallbackFn
+                    (DuckDBV2OperatorFinalizeCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_operator_set_finalize_callback operator)
+              ]
+        )
+        (attachOpaque (c_duckdb_v2_table_function_set_user_data function))
+        \installCallbacks -> do
+          configure function
+          installCallbacks
+          checked (c_duckdb_v2_table_function_set_operator function operator (operatorInput callbacks))
           register
 
 -- | Register a cast. Nothing keeps the native explicit-cast cost.

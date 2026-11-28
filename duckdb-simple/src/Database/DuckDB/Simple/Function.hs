@@ -63,6 +63,7 @@ module Database.DuckDB.Simple.Function (
   TypeDeclaration (..),
   TypedRow,
   createTableFunction,
+  createTableInOutFunction,
   Aggregate (..),
   createAggregate,
 ) where
@@ -89,7 +90,7 @@ import Database.DuckDB.Simple.Internal (
 import Database.DuckDB.Simple.Native
 import Database.DuckDB.Simple.Typed (TypedRow)
 import Database.DuckDB.Simple.Typed.Aggregate (Aggregate (..), createAggregateOn)
-import Database.DuckDB.Simple.Typed.Table (createTableFunctionOn)
+import Database.DuckDB.Simple.Typed.Table (createTableFunctionOn, createTableInOutFunctionOn)
 import Database.DuckDB.Simple.V2.Registration (TypeDeclaration (..))
 
 -- | Register a Haskell function under the supplied name.
@@ -178,6 +179,18 @@ createCollation conn = createCollationOn (ConnectionTarget conn)
 -- >     pure [(n, n * n) | n <- [0 .. count - 1 :: Int64]]
 createTableFunction :: (FromRow params, TypedRow params, TypedRow row) => Connection -> Text -> [Text] -> (params -> IO [row]) -> IO ()
 createTableFunction conn = createTableFunctionOn (ConnectionTarget conn)
+
+-- | Register a table in-out function. It takes a table, written as a subquery,
+-- and gives result rows for each row of the table:
+--
+-- > createTableInOutFunction conn "haskell_repeat" ["word"] \(word, times) ->
+-- >     pure (replicate times (Only (word :: Text)))
+-- > query_ conn "SELECT word FROM haskell_repeat((SELECT 'a', 2))" -- [Only "a", Only "a"]
+--
+-- 'FromRow' of @input@ converts each row of the table, by position. The rules
+-- of 'createTableFunction' for the result columns apply.
+createTableInOutFunction :: (FromRow input, TypedRow row) => Connection -> Text -> [Text] -> (input -> IO [row]) -> IO ()
+createTableInOutFunction conn = createTableInOutFunctionOn (ConnectionTarget conn)
 
 -- | Register an aggregate function. The function folds the rows of each group
 -- into a state.

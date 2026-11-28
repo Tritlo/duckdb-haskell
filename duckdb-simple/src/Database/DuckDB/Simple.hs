@@ -110,6 +110,7 @@ module Database.DuckDB.Simple (
   -- * User-defined table functions
   TypedRow,
   createTableFunction,
+  createTableInOutFunction,
 
   -- * User-defined aggregate functions
   Aggregate (..),
@@ -147,6 +148,7 @@ import Database.DuckDB.Simple.Function (
   createFunction,
   createFunctionWithState,
   createTableFunction,
+  createTableInOutFunction,
   deleteFunction,
  )
 import Database.DuckDB.Simple.Internal

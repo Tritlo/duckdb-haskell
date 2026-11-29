@@ -63,6 +63,10 @@ registrationTests =
     , testCase "a table function reports plan text and scan metrics" testTablePlanAndMetrics
     , testCase "a Haskell secret type creates secrets that DuckDB stores and finds" testSecrets
     , testCase "the object cache keeps one value for each type and key" testObjectCache
+    , testCase "a callback reads the object cache through its context" testContextObjectCache
+    , testCase "an operator transforms the arguments of each call" testOperatorArguments
+    , testCase "an operator over a table writes held-back rows in finalize" testOperatorFinalize
+    , testCase "a table function takes a stability through its configure action" testTableStability
     , testCase "custom type and normal and try cast" testCast
     , testCase "a composite value with a member of a custom type binds with no registered cast" testCastAliasMembers
     , testCase "a second cast for the same pair of types has no effect" testCastSecond
@@ -531,8 +535,12 @@ testSecrets = withConnection ":memory:" \connection -> do
       Secret.SecretConflictError
       (Secret.secret "haskell_token"){Secret.secretName = "from_haskell", Secret.secretValues = [("token", FieldText "xyz")]}
   Secret.secretValues created @?= [("token", FieldText "XYZ")]
-  fmap (Secret.secretName . fst) <$> Secret.lookupSecret connection "s3://bucket/key" "haskell_token" >>= (@?= Just "from_sql")
-  fmap (Secret.secretName . fst) <$> Secret.lookupSecret connection "gs://other" "haskell_token" >>= (@?= Just "from_haskell")
+  Just (scoped, scopedScore) <- Secret.lookupSecret connection "s3://bucket/key" "haskell_token"
+  Secret.secretName scoped @?= "from_sql"
+  Just (unscoped, unscopedScore) <- Secret.lookupSecret connection "gs://other" "haskell_token"
+  Secret.secretName unscoped @?= "from_haskell"
+  -- A secret with a matching scope scores higher than a secret with no scope.
+  assertBool (show (scopedScore, unscopedScore)) (scopedScore > unscopedScore)
   Secret.getSecret connection "missing" >>= (@?= Nothing)
   query_ connection "SELECT name FROM duckdb_secrets() ORDER BY name" >>= (@?= map Only ["from_haskell", "from_sql" :: Text])
 
@@ -553,6 +561,95 @@ testObjectCache = withEnvironment \environment -> withInstance environment [] \i
     Left (_ :: SQLError) -> pure ()
     Right value -> assertFailure ("expected an error, got " <> show value)
   ObjectCache.cachedObject inst "failed" (pure (7 :: Int)) >>= (@?= 7)
+
+-- | The bind callback of a table function takes its amount from the object
+-- cache of the instance. The action of the key runs one time for two queries.
+testContextObjectCache :: Assertion
+testContextObjectCache = withConnection ":memory:" \connection -> do
+  runs <- newIORef (0 :: Int)
+  let bind input result context = do
+        _ <- ObjectCache.contextCachedObject context "bind" (atomicModifyIORef' runs (\n -> (n + 1, ())) >> pure (1 :: Int64))
+        R.tableBindCallback tableDefinition input result context
+  R.registerTableFunction connection "managed_cached" [R.parameter "count" bigint] tableDefinition{R.tableBindCallback = bind}
+  query_ connection "SELECT amount FROM managed_cached(2)" >>= (@?= map Only ([42, 43] :: [Int64]))
+  query_ connection "SELECT amount FROM managed_cached(1)" >>= (@?= [Only (42 :: Int64)])
+  readIORef runs >>= (@?= 1)
+
+-- | Declare one BIGINT result column of an operator.
+operatorColumn :: Text -> R.BindCallback DuckDBV2TableFunctionBindInfoHandle
+operatorColumn column _ result context =
+  bracket
+    ( R.output (c_duckdb_v2_context_get_factory context) >>= \factory ->
+        R.output
+          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr nullPtr) 0)
+    )
+    (R.destroy c_duckdb_v2_logical_type_destroy)
+    \dtype ->
+      R.withText column \name nameLength -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name nameLength dtype)
+
+-- | An operator over the arguments of each call doubles its argument. Each row
+-- of the table before the call gives one call.
+testOperatorArguments :: Assertion
+testOperatorArguments = withConnection ":memory:" \connection -> do
+  let execute info _ = do
+        input <- R.output (c_duckdb_v2_operator_execute_get_input_chunk info)
+        count <- R.output (c_duckdb_v2_data_chunk_get_size input)
+        values <- R.output (c_duckdb_v2_data_chunk_get_vector input 0) >>= readIntegers (fromIntegral count)
+        outputChunk <- R.output (c_duckdb_v2_operator_execute_get_output_chunk info)
+        R.output (c_duckdb_v2_data_chunk_get_vector outputChunk 0) >>= (`writeIntegers` map (* 2) values)
+  R.registerTableInOutFunction
+    connection
+    "managed_double"
+    [R.parameter "x" bigint]
+    (R.operatorCallbacks DuckDBV2TableOperatorInputArguments (operatorColumn "doubled") execute)
+  query_ connection "SELECT doubled FROM managed_double(21::BIGINT)" >>= (@?= [Only (42 :: Int64)])
+  query_ connection "SELECT i, doubled FROM range(3) t(i), managed_double(i) ORDER BY i"
+    >>= (@?= [(0 :: Int64, 0 :: Int64), (1, 2), (2, 4)])
+
+-- | An operator over a table adds its input rows in the state of each thread,
+-- and its finalize callback writes the sum of the thread.
+testOperatorFinalize :: Assertion
+testOperatorFinalize = withConnection ":memory:" \connection -> do
+  let initialize info _ = newIORef (0 :: Int64) >>= R.setCallbackState (c_duckdb_v2_operator_init_local_set_local_state info)
+      execute info _ = do
+        total <- R.getCallbackState (c_duckdb_v2_operator_execute_get_local_state info) :: IO (IORef Int64)
+        input <- R.output (c_duckdb_v2_operator_execute_get_input_chunk info)
+        count <- R.output (c_duckdb_v2_data_chunk_get_size input)
+        values <- R.output (c_duckdb_v2_data_chunk_get_vector input 0) >>= readIntegers (fromIntegral count)
+        atomicModifyIORef' total (\sum' -> (sum' + sum values, ()))
+      finalize info _ = do
+        total <- R.getCallbackState (c_duckdb_v2_operator_finalize_get_local_state info) >>= readIORef
+        outputChunk <- R.output (c_duckdb_v2_operator_finalize_get_output_chunk info)
+        R.output (c_duckdb_v2_data_chunk_get_vector outputChunk 0) >>= (`writeIntegers` [total])
+      callbacks =
+        (R.operatorCallbacks DuckDBV2TableOperatorInputTable (operatorColumn "total") execute)
+          { R.operatorInitLocalCallback = Just initialize
+          , R.operatorFinalizeCallback = Just finalize
+          }
+  R.registerTableInOutFunction connection "managed_total" [] callbacks
+  query_ connection "SELECT sum(total)::BIGINT FROM managed_total((SELECT i FROM range(10000) t(i)))" >>= (@?= [Only (49995000 :: Int64)])
+
+-- | A table function takes the stability CONSISTENT_WITHIN_QUERY through the
+-- configure action. A key that a table function does not support raises an
+-- error.
+testTableStability :: Assertion
+testTableStability = withConnection ":memory:" \connection -> do
+  let configure function = do
+        R.withText "managed_stable" \name nameLength -> R.checked (c_duckdb_v2_table_function_set_name function name nameLength)
+        R.withRegistrationFactory (R.ConnectionTarget connection) \factory ->
+          R.output (c_duckdb_v2_table_function_get_signature function)
+            >>= R.configureFunctionSignature factory (R.FunctionSignature [R.parameter "count" bigint] Nothing)
+        R.checked
+          (c_duckdb_v2_table_function_set_property function DuckDBV2FunctionPropertyStability DuckDBV2FunctionPropertyStabilityConsistentWithinQuery)
+  R.registerTableFunctionWith (R.ConnectionTarget connection) configure tableDefinition
+  query_ connection "SELECT amount FROM managed_stable(2) UNION ALL SELECT amount FROM managed_stable(2) ORDER BY ALL"
+    >>= (@?= map Only ([42, 42, 43, 43] :: [Int64]))
+  let unsupported function =
+        R.checked
+          (c_duckdb_v2_table_function_set_property function DuckDBV2FunctionPropertyNullHandling DuckDBV2FunctionPropertyNullHandlingSpecial)
+  try (R.registerTableFunctionWith (R.ConnectionTarget connection) unsupported tableDefinition) >>= \case
+    Left err -> sqlErrorType err @?= Just ErrorInputInvalid
+    Right () -> assertFailure "expected an error for a property that a table function does not support"
 
 testCast :: Assertion
 testCast = withConnection ":memory:" \connection -> do

@@ -107,9 +107,10 @@ getSecret conn name = withConnectionHandle conn \native -> do
 
 -- | Find the secret of a type that applies best to a path, as DuckDB does for
 -- the credentials of a file that it opens: the secret whose scope is the
--- longest prefix of the path. The number is the length of that prefix. A
--- secret with no scope matches each path with the lowest number. 'Nothing'
--- means that no secret matches.
+-- longest prefix of the path. The number is the score of the match. A higher
+-- score is a better match, and a secret with no scope matches each path with
+-- the lowest score. Compare scores only with each other. 'Nothing' means that
+-- no secret matches.
 lookupSecret :: Connection -> Text -> Text -> IO (Maybe (Secret, Int64))
 lookupSecret conn path kind = withConnectionHandle conn \native -> do
   casts <- instanceCastFactory (connectionInstance conn)

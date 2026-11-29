@@ -37,9 +37,9 @@ testLibraryVersion =
   testCase "loads a supported DuckDB runtime" $ do
     versionPtr <- c_duckdb_library_version
     version <- peekCString (coerce versionPtr)
-    let unsupported = "Expected a DuckDB 2.0 release; loaded " <> version
+    let unsupported = "Expected a DuckDB 2.1 release; loaded " <> version
     case readP_to_S (char 'v' *> parseVersion <* eof) version of
-      [(Version [2, 0, _] [], "")] -> pure ()
+      [(Version [2, 1, _] [], "")] -> pure ()
       _ -> assertFailure unsupported
     expected <- lookupEnv "DUCKDB_TEST_VERSION"
     forM_ expected $ \wanted -> version @?= ('v' : wanted)

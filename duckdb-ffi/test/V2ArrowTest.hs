@@ -15,7 +15,7 @@ import Foreign.C.String (peekCString)
 import Foreign.C.Types (CBool (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Array (withArray)
-import Foreign.Marshal.Utils (fillBytes, with)
+import Foreign.Marshal.Utils (fillBytes)
 import Foreign.Ptr (Ptr, freeHaskellFunPtr, nullFunPtr, nullPtr)
 import Foreign.Storable (Storable (..))
 import GHC.Records (getField)
@@ -29,11 +29,13 @@ import V2Test (
   consume,
   countCall,
   output,
+  outputView,
   readIntegers,
   readView,
   withConnection,
   withFactory,
   withHandle,
+  withNames,
   withResult,
   withStatement,
   withType,
@@ -68,7 +70,7 @@ bigint :: DuckDBV2ValueHandle -> IO Int64
 bigint value = output (c_duckdb_v2_value_get_bigint value)
 
 varchar :: DuckDBV2ValueHandle -> IO String
-varchar value = output (c_duckdb_v2_value_get_varchar value) >>= readView
+varchar value = outputView (c_duckdb_v2_value_get_varchar value)
 
 -- | Read the BIGINT column and the VARCHAR column of each row of a chunk.
 readRows :: DuckDBV2DataChunkHandle -> IO [(Maybe Int64, Maybe String)]
@@ -115,9 +117,9 @@ arrowColumns ptr = do
 schemaFields :: DuckDBV2SchemaHandle -> IO [(String, DuckDBV2LogicalTypeId)]
 schemaFields schema = do
   count <- output (c_duckdb_v2_schema_get_count schema)
-  forM [0 .. fromIntegral count - 1 :: Int] $ \i -> alloca $ \name -> do
-    ty <- output (c_duckdb_v2_schema_get_field schema (fromIntegral i) name)
-    (,) <$> (peek name >>= readView . coerce) <*> output (c_duckdb_v2_logical_type_get_id ty)
+  forM [0 .. fromIntegral count - 1 :: Int] $ \i -> alloca $ \name -> alloca $ \nameLen -> do
+    ty <- output (c_duckdb_v2_schema_get_field schema (fromIntegral i) name nameLen)
+    (,) <$> ((,) <$> peek name <*> peek nameLen >>= readView) <*> output (c_duckdb_v2_logical_type_get_id ty)
 
 -- | Write the source rows into a new chunk and give the chunk to the exporter, which destroys it.
 exportRows :: DuckDBV2FactoryHandle -> Ptr DuckDBV2LogicalTypeHandle -> DuckDBV2ArrowExporterHandle -> IO ()
@@ -136,7 +138,7 @@ exportRows factory types exporter = alloca $ \slot -> do
           checked (c_duckdb_v2_vector_set_value amounts row value)
         Nothing -> checked (c_duckdb_v2_vector_set_null amounts row)
       case label of
-        Just text -> withView text $ \view -> withHandle (c_duckdb_v2_value_create_varchar factory view) c_duckdb_v2_value_destroy $ \value ->
+        Just text -> withView text $ \view viewLen -> withHandle (c_duckdb_v2_value_create_varchar factory view viewLen) c_duckdb_v2_value_destroy $ \value ->
           checked (c_duckdb_v2_vector_set_value labels row value)
         Nothing -> checked (c_duckdb_v2_vector_set_null labels row)
     checked (c_duckdb_v2_arrow_exporter_append exporter slot (CBool 1) (CBool 0))
@@ -177,7 +179,7 @@ transfer context schema exporter =
       checked (c_duckdb_v2_arrow_exporter_next_array exporter none)
       released none >>= assertBool "no array after the flushed array"
       -- The importer reads the schema and does not consume it.
-      rest <- withHandle (c_duckdb_v2_arrow_importer_create context schema 2) c_duckdb_v2_arrow_importer_destroy $ \importer -> do
+      rest <- withHandle (c_duckdb_v2_arrow_importer_create context (ConstPtr schema) 2) c_duckdb_v2_arrow_importer_destroy $ \importer -> do
         withHandle (c_duckdb_v2_arrow_importer_get_schema importer) c_duckdb_v2_schema_destroy $ \resolved ->
           schemaFields resolved >>= (@?= [("amount", DuckDBV2LogicalTypeIdBigInt), ("label", DuckDBV2LogicalTypeIdVarchar)])
         drain importer >>= (@?= [])
@@ -222,25 +224,27 @@ testRoundTrip = do
         countCall binds
         factory <- output (c_duckdb_v2_context_get_factory context)
         withType factory "BIGINT" $ \integer -> withType factory "VARCHAR" $ \text -> withArray [integer, text] $ \types ->
-          withView "amount" $ \amount -> withView "label" $ \label -> do
-            names <- mapM (peek . coerce) [amount, label]
-            withArray names $ \columns ->
-              withHandle (c_duckdb_v2_arrow_exporter_create context (ConstPtr types) (ConstPtr columns) 2 3) c_duckdb_v2_arrow_exporter_destroy $ \exporter ->
-                withArrowSchema $ \schema -> do
-                  checked (c_duckdb_v2_arrow_exporter_get_schema exporter schema)
-                  columnFormats <- arrowColumns schema
-                  map fst columnFormats @?= ["amount", "label"]
-                  lookup "amount" columnFormats @?= Just "l"
-                  -- An empty chunk with the column types of the exporter adds no rows. The exporter rejects an
-                  -- empty chunk with other column types, and leaves it to the caller.
-                  withArray [text, integer] $ \swapped -> forM_ [(types, DuckDBV2ErrorNone), (swapped, DuckDBV2ErrorInputInvalid)] $ \(chunkTypes, expected) ->
-                    alloca $ \slot -> do
-                      poke slot (coerce nullPtr)
-                      flip finally (c_duckdb_v2_data_chunk_destroy slot) $ do
-                        checked (c_duckdb_v2_data_chunk_create factory (ConstPtr chunkTypes) 2 slot)
-                        c_duckdb_v2_arrow_exporter_append exporter slot (CBool 1) (CBool 0) nullPtr >>= (@?= expected)
-                  exportRows factory types exporter
-                  transfer context schema exporter >>= (@?= [take 2 sourceRows, take 2 (drop 2 sourceRows), drop 4 sourceRows])
+          withView "amount" $ \amount amountLen -> withView "label" $ \label labelLen -> do
+            withArray [amount, label] $ \columns -> withArray [amountLen, labelLen] $ \lens ->
+              withHandle
+                (c_duckdb_v2_arrow_exporter_create context (ConstPtr types) (ConstPtr columns) (ConstPtr lens) 2 3)
+                c_duckdb_v2_arrow_exporter_destroy
+                $ \exporter ->
+                  withArrowSchema $ \schema -> do
+                    checked (c_duckdb_v2_arrow_exporter_get_schema exporter schema)
+                    columnFormats <- arrowColumns schema
+                    map fst columnFormats @?= ["amount", "label"]
+                    lookup "amount" columnFormats @?= Just "l"
+                    -- An empty chunk with the column types of the exporter adds no rows. The exporter rejects an
+                    -- empty chunk with other column types, and leaves it to the caller.
+                    withArray [text, integer] $ \swapped -> forM_ [(types, DuckDBV2ErrorNone), (swapped, DuckDBV2ErrorInputInvalid)] $ \(chunkTypes, expected) ->
+                      alloca $ \slot -> do
+                        poke slot (coerce nullPtr)
+                        flip finally (c_duckdb_v2_data_chunk_destroy slot) $ do
+                          checked (c_duckdb_v2_data_chunk_create factory (ConstPtr chunkTypes) 2 slot)
+                          c_duckdb_v2_arrow_exporter_append exporter slot (CBool 1) (CBool 0) nullPtr >>= (@?= expected)
+                    exportRows factory types exporter
+                    transfer context schema exporter >>= (@?= [take 2 sourceRows, take 2 (drop 2 sourceRows), drop 4 sourceRows])
       execute info _context err = callbackGuard failures err $ do
         rows <- output (c_duckdb_v2_scalar_function_exec_get_row_count info)
         vector <- output (c_duckdb_v2_scalar_function_exec_get_result info)
@@ -257,7 +261,7 @@ testRoundTrip = do
           withConnection $ \conn -> withFactory conn $ \factory -> do
             withType factory "BIGINT" $ \ty ->
               withHandle (c_duckdb_v2_scalar_function_create factory) c_duckdb_v2_scalar_function_destroy $ \function -> do
-                withView "v2_arrow_round_trip" $ \name -> checked (c_duckdb_v2_scalar_function_set_name function (coerce name))
+                withView "v2_arrow_round_trip" $ \name nameLen -> checked (c_duckdb_v2_scalar_function_set_name function name nameLen)
                 signature <- output (c_duckdb_v2_scalar_function_get_signature function)
                 checked (c_duckdb_v2_function_signature_set_return_type signature ty)
                 checked (c_duckdb_v2_scalar_function_set_bind_callback function bindPtr)
@@ -324,7 +328,7 @@ stepArrays result = do
 withArrowResult :: DuckDBV2ConnectionHandle -> String -> DuckDBIdx -> (DuckDBV2ArrowResultHandle -> IO a) -> IO a
 withArrowResult conn sql batchSize action = withStatement conn sql $ \statement ->
   withHandle
-    (c_duckdb_v2_statement_execute_arrow conn statement (coerce nullPtr) (coerce nullPtr) 0 batchSize)
+    (c_duckdb_v2_statement_execute_arrow conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 batchSize)
     c_duckdb_v2_arrow_result_destroy
     action
 
@@ -359,30 +363,31 @@ testResults = withConnection $ \conn -> do
     output (c_duckdb_v2_arrow_result_get_result_type result) >>= (@?= DuckDBV2ResultTypeQueryResult)
   withFactory conn $ \factory -> withHandle (c_duckdb_v2_value_create_bigint factory 7) c_duckdb_v2_value_destroy $ \value -> withArray [value, value] $ \values -> do
     -- Execute the statement with the first count values and their names. The execution must fail with INPUT_INVALID.
-    let refused sql names count = withStatement conn sql $ \statement -> alloca $ \slot -> do
+    let refused sql names lens count = withStatement conn sql $ \statement -> alloca $ \slot -> do
           poke slot (coerce nullPtr)
-          c_duckdb_v2_statement_execute_arrow conn statement names (ConstPtr values) count 0 slot nullPtr
+          c_duckdb_v2_statement_execute_arrow conn statement names lens (ConstPtr values) count 0 slot nullPtr
             >>= assertEqual sql DuckDBV2ErrorInputInvalid
           peek slot >>= (@?= coerce nullPtr)
         -- Execute the statement with the first value and its name, and read the value back.
-        accepted sql names = withStatement conn sql $ \statement ->
-          withHandle (c_duckdb_v2_statement_execute_arrow conn statement names (ConstPtr values) 1 0) c_duckdb_v2_arrow_result_destroy $ \result ->
+        accepted sql names lens = withStatement conn sql $ \statement ->
+          withHandle (c_duckdb_v2_statement_execute_arrow conn statement names lens (ConstPtr values) 1 0) c_duckdb_v2_arrow_result_destroy $ \result ->
             stepArrays result >>= (@?= [[7]])
-        positional = DuckDBV2IdentifierT (DuckDBV2Str (ConstPtr nullPtr) 0)
-    refused "PIVOT v2_amounts ON amount" (coerce nullPtr) 1
-    -- A name for a positional parameter is rejected, and so is a positional value for a named parameter. A {NULL, 0}
+        noNames = (coerce nullPtr, coerce nullPtr)
+    uncurry (refused "PIVOT v2_amounts ON amount") noNames 1
+    -- A name for a positional parameter is rejected, and so is a positional value for a named parameter. A (NULL, 0)
     -- name keeps the value positional. Named and positional keys cannot be mixed.
-    withView "amount" $ \amount -> do
-      refused "SELECT $1::BIGINT" (coerce amount) 1
-      accepted "SELECT $amount::BIGINT" (coerce amount)
-      named <- peek (coerce amount)
-      withArray [DuckDBV2IdentifierT named, positional] $ \names -> refused "SELECT $amount::BIGINT" (ConstPtr names) 2
-    refused "SELECT $amount::BIGINT" (coerce nullPtr) 1
-    with positional $ \name -> accepted "SELECT $1::BIGINT" (ConstPtr name)
+    withNames ["amount"] $ \names lens -> do
+      refused "SELECT $1::BIGINT" names lens 1
+      accepted "SELECT $amount::BIGINT" names lens
+    withView "amount" $ \amount amountLen ->
+      withArray [amount, ConstPtr nullPtr] $ \names -> withArray [amountLen, 0] $ \lens ->
+        refused "SELECT $amount::BIGINT" (ConstPtr names) (ConstPtr lens) 2
+    uncurry (refused "SELECT $amount::BIGINT") noNames 1
+    withArray [ConstPtr nullPtr] $ \names -> withArray [0] $ \lens -> accepted "SELECT $1::BIGINT" (ConstPtr names) (ConstPtr lens)
   -- A statement that fails to bind gives no result.
   withStatement conn "SELECT absent_column" $ \statement -> alloca $ \slot -> do
     poke slot (coerce nullPtr)
-    code <- c_duckdb_v2_statement_execute_arrow conn statement (coerce nullPtr) (coerce nullPtr) 0 0 slot nullPtr
+    code <- c_duckdb_v2_statement_execute_arrow conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 0 slot nullPtr
     assertBool ("a statement that fails to bind fails: " <> show code) (code /= DuckDBV2ErrorNone)
     peek slot >>= (@?= coerce nullPtr)
   -- One statement runs on a connection at a time. An interrupt cancels the running result: a step reports
@@ -390,7 +395,8 @@ testResults = withConnection $ \conn -> do
   withArrowResult conn "SELECT i::BIGINT FROM range(100000) t(i)" 0 $ \running -> do
     withStatement conn "SELECT 9::BIGINT" $ \statement -> alloca $ \slot -> do
       poke slot (coerce nullPtr)
-      c_duckdb_v2_statement_execute_arrow conn statement (coerce nullPtr) (coerce nullPtr) 0 0 slot nullPtr >>= (@?= DuckDBV2ErrorResourceInUse)
+      c_duckdb_v2_statement_execute_arrow conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 0 slot nullPtr
+        >>= (@?= DuckDBV2ErrorResourceInUse)
       peek slot >>= (@?= coerce nullPtr)
     checked (c_duckdb_v2_connection_interrupt conn)
     withArrowArray $ \array -> alloca $ \status -> do

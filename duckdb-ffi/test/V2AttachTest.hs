@@ -22,8 +22,8 @@ tests =
 
 -- | Set one attach option from text.
 setOption :: DuckDBV2AttachOptionsHandle -> String -> String -> IO ()
-setOption options key setting = withView key $ \name -> withView setting $ \value ->
-  checked (c_duckdb_v2_attach_options_set options (coerce name) value)
+setOption options key setting = withView key $ \name nameLen -> withView setting $ \value valueLen ->
+  checked (c_duckdb_v2_attach_options_set options name nameLen value valueLen)
 
 testAttachOptions :: IO ()
 testAttachOptions =
@@ -37,10 +37,10 @@ testAttachOptions =
     )
     (\path -> withCString path (void . removeTestFile))
     ( \path -> withInstance $ \instanceHandle ->
-        withHandle (c_duckdb_v2_connection_create instanceHandle) c_duckdb_v2_connection_destroy $ \conn -> withView path $ \file -> do
-          let attach name options = withView name $ \view ->
-                checked (c_duckdb_v2_instance_attach instanceHandle (coerce view) file options (CBool 0))
-              detach name = withView name $ \view -> checked (c_duckdb_v2_instance_detach instanceHandle (coerce view))
+        withHandle (c_duckdb_v2_connection_create instanceHandle) c_duckdb_v2_connection_destroy $ \conn -> withView path $ \file fileLen -> do
+          let attach name options = withView name $ \view viewLen ->
+                checked (c_duckdb_v2_instance_attach instanceHandle view viewLen file fileLen options (CBool 0))
+              detach name = withView name $ \view viewLen -> checked (c_duckdb_v2_instance_detach instanceHandle view viewLen)
               readOnly name = withResult conn ("SELECT readonly::BIGINT FROM duckdb_databases() WHERE database_name = '" <> name <> "'") readIntegers
           attach "v2_created" (coerce nullPtr)
           readOnly "v2_created" >>= (@?= [Just 0])
@@ -54,15 +54,15 @@ testAttachOptions =
             detach "v2_read_only"
           withHandle (c_duckdb_v2_attach_options_create instanceHandle) c_duckdb_v2_attach_options_destroy $ \options -> do
             setOption options "v2_no_such_option" "1"
-            withView "v2_unknown" $ \name -> do
-              code <- c_duckdb_v2_instance_attach instanceHandle (coerce name) file options (CBool 0) nullPtr
+            withView "v2_unknown" $ \name nameLen -> do
+              code <- c_duckdb_v2_instance_attach instanceHandle name nameLen file fileLen options (CBool 0) nullPtr
               assertBool "an unknown option fails the attach" (code /= DuckDBV2ErrorNone)
             readOnly "v2_unknown" >>= (@?= [])
           -- READ_ONLY takes a boolean. The text "maybe" does not cast to one.
           withHandle (c_duckdb_v2_attach_options_create instanceHandle) c_duckdb_v2_attach_options_destroy $ \options -> do
             setOption options "READ_ONLY" "maybe"
-            withView "v2_ill_typed" $ \name -> do
-              code <- c_duckdb_v2_instance_attach instanceHandle (coerce name) file options (CBool 0) nullPtr
+            withView "v2_ill_typed" $ \name nameLen -> do
+              code <- c_duckdb_v2_instance_attach instanceHandle name nameLen file fileLen options (CBool 0) nullPtr
               assertBool "an ill-typed option fails the attach" (code /= DuckDBV2ErrorNone)
             readOnly "v2_ill_typed" >>= (@?= [])
     )
@@ -77,20 +77,20 @@ testAttachConflicts =
         pure path
     )
     (\path -> withCString path (void . removeTestFile))
-    ( \path -> withInstance $ \instanceHandle -> withView path $ \file -> withView ":memory:" $ \memory -> do
-        let attach name target = withView name $ \view -> c_duckdb_v2_instance_attach instanceHandle (coerce view) target (coerce nullPtr) (CBool 0) nullPtr
-            detach name = withView name $ \view -> c_duckdb_v2_instance_detach instanceHandle (coerce view) nullPtr
-        attach "v2_first" file >>= (@?= DuckDBV2ErrorNone)
-        attach "v2_second" file >>= (@?= DuckDBV2ErrorResourceInUse)
-        attach "v2_second" memory >>= (@?= DuckDBV2ErrorNone)
-        attach "v2_first" memory >>= \code -> assertBool ("an attached name fails the attach: " <> show code) (code /= DuckDBV2ErrorNone)
+    ( \path -> withInstance $ \instanceHandle -> withView path $ \file fileLen -> withView ":memory:" $ \memory memoryLen -> do
+        let attach name target targetLen = withView name $ \view viewLen -> c_duckdb_v2_instance_attach instanceHandle view viewLen target targetLen (coerce nullPtr) (CBool 0) nullPtr
+            detach name = withView name $ \view viewLen -> c_duckdb_v2_instance_detach instanceHandle view viewLen nullPtr
+        attach "v2_first" file fileLen >>= (@?= DuckDBV2ErrorNone)
+        attach "v2_second" file fileLen >>= (@?= DuckDBV2ErrorResourceInUse)
+        attach "v2_second" memory memoryLen >>= (@?= DuckDBV2ErrorNone)
+        attach "v2_first" memory memoryLen >>= \code -> assertBool ("an attached name fails the attach: " <> show code) (code /= DuckDBV2ErrorNone)
         detach "v2_second" >>= (@?= DuckDBV2ErrorNone)
         detach "v2_first" >>= (@?= DuckDBV2ErrorNone)
         detach "v2_first" >>= (@?= DuckDBV2ErrorInputInvalid)
         -- Attach options belong to the instance that created them.
         withInstance $ \other -> do
           let attachWith owner = withHandle (c_duckdb_v2_attach_options_create owner) c_duckdb_v2_attach_options_destroy $ \options ->
-                withView "v2_owned" $ \name -> c_duckdb_v2_instance_attach instanceHandle (coerce name) memory options (CBool 0) nullPtr
+                withView "v2_owned" $ \name nameLen -> c_duckdb_v2_instance_attach instanceHandle name nameLen memory memoryLen options (CBool 0) nullPtr
           attachWith other >>= \code -> assertBool ("options of another instance fail the attach: " <> show code) (code /= DuckDBV2ErrorNone)
           attachWith instanceHandle >>= (@?= DuckDBV2ErrorNone)
           detach "v2_owned" >>= (@?= DuckDBV2ErrorNone)

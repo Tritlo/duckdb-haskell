@@ -32,9 +32,9 @@ import V2Test (
   expectCallbackFailure,
   failOnPurpose,
   output,
+  outputView,
   readArgument,
   readIntegers,
-  readView,
   withConnection,
   withFactory,
   withHandle,
@@ -61,27 +61,25 @@ tests =
 
 -- | Read the name of an argument.
 argName :: DuckDBV2FunctionBindInfoHandle -> DuckDBIdx -> IO String
-argName info index = alloca $ \name -> do
-  checked (c_duckdb_v2_function_bind_get_arg_name info index name)
-  peek name >>= readView . coerce
+argName info index = outputView (c_duckdb_v2_function_bind_get_arg_name info index)
 
 -- | Look up an argument by name. The index starts as 99, so a lookup that does not find the name returns 99.
 argIndex :: DuckDBV2FunctionBindInfoHandle -> String -> IO (CBool, DuckDBIdx)
-argIndex info text = withView text $ \name -> alloca $ \index -> alloca $ \found -> do
+argIndex info text = withView text $ \name nameLen -> alloca $ \index -> alloca $ \found -> do
   poke index 99
-  checked (c_duckdb_v2_function_bind_get_arg_index info (coerce name) index found)
+  checked (c_duckdb_v2_function_bind_get_arg_index info name nameLen index found)
   (,) <$> peek found <*> peek index
 
 -- | Read an option as text, with the scope that the value comes from.
 readOption :: DuckDBV2ConfigHandle -> String -> IO (String, DuckDBV2SettingScope)
-readOption config text = withView text $ \name -> alloca $ \scope ->
-  withHandle (\value -> c_duckdb_v2_config_get_option_value config (coerce name) value scope) c_duckdb_v2_value_destroy $ \value -> do
-    setting <- output (c_duckdb_v2_value_get_varchar value) >>= readView
+readOption config text = withView text $ \name nameLen -> alloca $ \scope ->
+  withHandle (\value -> c_duckdb_v2_config_get_option_value config name nameLen value scope) c_duckdb_v2_value_destroy $ \value -> do
+    setting <- outputView (c_duckdb_v2_value_get_varchar value)
     (,) setting <$> peek scope
 
 -- | Ask a file system whether a file exists at a path.
 pathExists :: DuckDBV2FileSystemHandle -> String -> IO CBool
-pathExists fileSystem path = withView path $ \view -> output (c_duckdb_v2_file_system_path_exists fileSystem view)
+pathExists fileSystem path = withView path $ \view viewLen -> output (c_duckdb_v2_file_system_path_exists fileSystem view viewLen)
 
 testScalarCallbacks :: IO ()
 testScalarCallbacks = do
@@ -103,7 +101,7 @@ testScalarCallbacks = do
           checked (c_duckdb_v2_function_bind_get_arg_count info nullPtr nullPtr nullPtr nullPtr)
           mapM (argName info) [0 .. 6] >>= (@?= ["p", "x", "", "", "n", "extra", "p"])
           alloca $ \name -> do
-            code <- c_duckdb_v2_function_bind_get_arg_name info 7 name nullPtr
+            code <- c_duckdb_v2_function_bind_get_arg_name info 7 name nullPtr nullPtr
             assertBool "an index after the last argument fails" (code /= DuckDBV2ErrorNone)
           argIndex info "X" >>= (@?= (CBool 1, 1))
           argIndex info "N" >>= (@?= (CBool 1, 4))
@@ -161,10 +159,10 @@ testScalarCallbacks = do
                     withConnection $ \conn -> withFactory conn $ \factory -> do
                       withType factory "BIGINT" $ \ty ->
                         withHandle (c_duckdb_v2_scalar_function_create factory) c_duckdb_v2_scalar_function_destroy $ \function -> do
-                          withView "v2_probe" $ \name -> checked (c_duckdb_v2_scalar_function_set_name function (coerce name))
+                          withView "v2_probe" $ \name nameLen -> checked (c_duckdb_v2_scalar_function_set_name function name nameLen)
                           signature <- output (c_duckdb_v2_scalar_function_get_signature function)
-                          let parameter name value kind = withView name $ \view ->
-                                checked (c_duckdb_v2_function_signature_add_parameter signature (coerce view) ty value kind)
+                          let parameter name value kind = withView name $ \view viewLen ->
+                                checked (c_duckdb_v2_function_signature_add_parameter signature view viewLen ty value kind)
                           parameter "p" (coerce nullPtr) DuckDBV2FunctionParameterKindPositionalOnly
                           parameter "x" (coerce nullPtr) DuckDBV2FunctionParameterKindStandard
                           parameter "args" (coerce nullPtr) DuckDBV2FunctionParameterKindPositionalVariadic
@@ -180,8 +178,8 @@ testScalarCallbacks = do
                           checked (c_duckdb_v2_connection_register_scalar_function conn function)
                       -- The context gives the config of its connection, so the callback sees the session value.
                       config <- output (c_duckdb_v2_connection_get_config conn)
-                      withView "default_order" $ \name -> withView "desc" $ \setting ->
-                        checked (c_duckdb_v2_config_set_option_text config (coerce name) setting DuckDBV2SettingScopeSession)
+                      withView "default_order" $ \name nameLen -> withView "desc" $ \setting settingLen ->
+                        checked (c_duckdb_v2_config_set_option_text config name nameLen setting settingLen DuckDBV2SettingScopeSession)
                       -- The argument i is a column, so the engine cannot fold the call into a constant.
                       withResult conn "SELECT v2_probe(i, 1, 2, 3, extra := 5, p := 6) FROM range(3) t(i)" $ \result ->
                         readIntegers result >>= (@?= replicate 3 (Just 42))
@@ -242,17 +240,17 @@ testCastCallbacks = do
           $ \unwrapPtr ->
             withConnection $ \conn -> withFactory conn $ \factory -> withType factory "BIGINT" $ \ty -> do
               -- Register an alias of BIGINT, a function that takes the alias, and a cast from BIGINT to the alias.
-              let register typeName functionName cost = withView typeName $ \name -> do
+              let register typeName functionName cost = withView typeName $ \name nameLen -> do
                     withHandle (c_duckdb_v2_custom_type_create factory) c_duckdb_v2_custom_type_destroy $ \custom -> do
-                      checked (c_duckdb_v2_custom_type_set_name custom (coerce name))
+                      checked (c_duckdb_v2_custom_type_set_name custom name nameLen)
                       checked (c_duckdb_v2_custom_type_set_base_type custom ty)
                       checked (c_duckdb_v2_connection_register_custom_type conn custom)
-                    withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty (coerce name)) c_duckdb_v2_logical_type_destroy $ \alias -> do
+                    withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty name nameLen) c_duckdb_v2_logical_type_destroy $ \alias -> do
                       withHandle (c_duckdb_v2_scalar_function_create factory) c_duckdb_v2_scalar_function_destroy $ \function -> do
-                        withView functionName $ \view -> checked (c_duckdb_v2_scalar_function_set_name function (coerce view))
+                        withView functionName $ \view viewLen -> checked (c_duckdb_v2_scalar_function_set_name function view viewLen)
                         signature <- output (c_duckdb_v2_scalar_function_get_signature function)
-                        withView "v" $ \view ->
-                          checked (c_duckdb_v2_function_signature_add_parameter signature (coerce view) alias (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                        withView "v" $ \view viewLen ->
+                          checked (c_duckdb_v2_function_signature_add_parameter signature view viewLen alias (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
                         checked (c_duckdb_v2_function_signature_set_return_type signature ty)
                         checked (c_duckdb_v2_scalar_function_set_exec_callback function unwrapPtr)
                         checked (c_duckdb_v2_connection_register_scalar_function conn function)
@@ -270,7 +268,7 @@ testCastCallbacks = do
               withStatement conn "SELECT v2_take_strict(i) FROM range(3) t(i)" $ \statement -> alloca $ \slot -> do
                 poke slot (coerce nullPtr)
                 flip finally (c_duckdb_v2_result_destroy slot) $ do
-                  code <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) 0 slot nullPtr
+                  code <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 slot nullPtr
                   assertBool "a negative cost does not apply the cast implicitly" (code /= DuckDBV2ErrorNone)
               withResult conn "SELECT v2_take_strict(CAST(i AS v2_strict)) FROM range(3) t(i)" $ \result ->
                 readIntegers result >>= (@?= [Just 100, Just 101, Just 102])
@@ -297,9 +295,9 @@ testCustomOption = do
       (DuckDBV2CustomOptionUpdateCallbackFn <$> toFunPtr (DuckDBV2CustomOptionUpdateCallbackFn_Aux update))
       (freeHaskellFunPtr . getField @"unwrap")
       $ \updatePtr ->
-        withConnection $ \conn -> withFactory conn $ \factory -> withView "v2_probe_option" $ \name -> do
+        withConnection $ \conn -> withFactory conn $ \factory -> withView "v2_probe_option" $ \name nameLen -> do
           withHandle (c_duckdb_v2_custom_option_create factory) c_duckdb_v2_custom_option_destroy $ \option -> do
-            checked (c_duckdb_v2_custom_option_set_name option (coerce name))
+            checked (c_duckdb_v2_custom_option_set_name option name nameLen)
             withHandle (c_duckdb_v2_value_create_bigint factory 1) c_duckdb_v2_value_destroy $ \value ->
               checked (c_duckdb_v2_custom_option_set_default_value option value)
             with (borrowedOpaque user) $ \opaque -> checked (c_duckdb_v2_custom_option_set_user_data option opaque)
@@ -321,7 +319,7 @@ testCustomOption = do
           expect (DuckDBV2SettingScopeGlobal, CBool 1, 1) 1
           config <- output (c_duckdb_v2_connection_get_config conn)
           withHandle (c_duckdb_v2_value_create_bigint factory 4) c_duckdb_v2_value_destroy $ \value ->
-            checked (c_duckdb_v2_config_set_option_value config (coerce name) value DuckDBV2SettingScopeDefault)
+            checked (c_duckdb_v2_config_set_option_value config name nameLen value DuckDBV2SettingScopeDefault)
           expect (DuckDBV2SettingScopeSession, CBool 0, 4) 40
   readIORef failures >>= (@?= [])
 
@@ -385,10 +383,10 @@ testScalarFailures = do
                 withConnection $ \conn -> withFactory conn $ \factory -> do
                   withType factory "BIGINT" $ \ty ->
                     withHandle (c_duckdb_v2_scalar_function_create factory) c_duckdb_v2_scalar_function_destroy $ \function -> do
-                      withView "v2_fail" $ \name -> checked (c_duckdb_v2_scalar_function_set_name function (coerce name))
+                      withView "v2_fail" $ \name nameLen -> checked (c_duckdb_v2_scalar_function_set_name function name nameLen)
                       signature <- output (c_duckdb_v2_scalar_function_get_signature function)
-                      forM_ ["stage", "x"] $ \name -> withView name $ \view ->
-                        checked (c_duckdb_v2_function_signature_add_parameter signature (coerce view) ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                      forM_ ["stage", "x"] $ \name -> withView name $ \view viewLen ->
+                        checked (c_duckdb_v2_function_signature_add_parameter signature view viewLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
                       checked (c_duckdb_v2_function_signature_set_return_type signature ty)
                       checked (c_duckdb_v2_scalar_function_set_bind_callback function bindPtr)
                       checked (c_duckdb_v2_scalar_function_set_init_callback function initializePtr)
@@ -427,12 +425,12 @@ testCastFailure = do
     (DuckDBV2CastFunctionExecCallbackFn <$> toFunPtr (DuckDBV2CastFunctionExecCallbackFn_Aux cast))
     (freeHaskellFunPtr . getField @"unwrap")
     $ \castPtr ->
-      withConnection $ \conn -> withFactory conn $ \factory -> withType factory "BIGINT" $ \ty -> withView "v2_guarded" $ \name -> do
+      withConnection $ \conn -> withFactory conn $ \factory -> withType factory "BIGINT" $ \ty -> withView "v2_guarded" $ \name nameLen -> do
         withHandle (c_duckdb_v2_custom_type_create factory) c_duckdb_v2_custom_type_destroy $ \custom -> do
-          checked (c_duckdb_v2_custom_type_set_name custom (coerce name))
+          checked (c_duckdb_v2_custom_type_set_name custom name nameLen)
           checked (c_duckdb_v2_custom_type_set_base_type custom ty)
           checked (c_duckdb_v2_connection_register_custom_type conn custom)
-        withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty (coerce name)) c_duckdb_v2_logical_type_destroy $ \alias ->
+        withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty name nameLen) c_duckdb_v2_logical_type_destroy $ \alias ->
           withHandle (c_duckdb_v2_cast_function_create factory) c_duckdb_v2_cast_function_destroy $ \function -> do
             checked (c_duckdb_v2_cast_function_set_source_type function ty)
             checked (c_duckdb_v2_cast_function_set_target_type function alias)
@@ -455,7 +453,7 @@ testCustomOptionFailure = do
   let update info context err = callbackGuard failures err $ do
         value <- withHandle (c_duckdb_v2_custom_option_update_get_value info) c_duckdb_v2_value_destroy (output . c_duckdb_v2_value_get_bigint)
         factory <- output (c_duckdb_v2_context_get_factory context)
-        let replace text = withView text $ \view -> withHandle (c_duckdb_v2_value_create_varchar factory view) c_duckdb_v2_value_destroy $ \replacement ->
+        let replace text = withView text $ \view viewLen -> withHandle (c_duckdb_v2_value_create_varchar factory view viewLen) c_duckdb_v2_value_destroy $ \replacement ->
               c_duckdb_v2_custom_option_update_set_value info replacement nullPtr
         replace "not a number" >>= assertBool "a replacement that does not cast to BIGINT fails" . (/= DuckDBV2ErrorNone)
         replace (show value) >>= (@?= DuckDBV2ErrorNone)
@@ -466,7 +464,7 @@ testCustomOptionFailure = do
     $ \updatePtr ->
       withConnection $ \conn -> withFactory conn $ \factory -> do
         withHandle (c_duckdb_v2_custom_option_create factory) c_duckdb_v2_custom_option_destroy $ \option -> do
-          withView "v2_guarded_option" $ \name -> checked (c_duckdb_v2_custom_option_set_name option (coerce name))
+          withView "v2_guarded_option" $ \name nameLen -> checked (c_duckdb_v2_custom_option_set_name option name nameLen)
           withHandle (c_duckdb_v2_value_create_bigint factory 1) c_duckdb_v2_value_destroy $ \value ->
             checked (c_duckdb_v2_custom_option_set_default_value option value)
           checked (c_duckdb_v2_custom_option_set_update_callback option updatePtr)
@@ -513,7 +511,7 @@ testRegistrationFailures = do
         $ \castPtr ->
           withInstance $ \other -> withConnection $ \conn -> withFactory conn $ \factory -> withType factory "BIGINT" $ \ty ->
             withHandle
-              (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdAny (coerce nullPtr) (coerce nullPtr) 0)
+              (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdAny (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
               c_duckdb_v2_logical_type_destroy
               $ \anyType -> do
                 -- The part "concrete type" replaces BIGINT with ANY. The part "own factory" creates the object through
@@ -524,15 +522,15 @@ testRegistrationFailures = do
                 eachPartRequired (["name", "exec callback", "return type", "concrete type", "own factory"] <> signatureRules) $ \omitted ->
                   withHandle (c_duckdb_v2_value_create_bigint factory 1) c_duckdb_v2_value_destroy $ \one ->
                     withHandle (c_duckdb_v2_scalar_function_create (creator omitted)) c_duckdb_v2_scalar_function_destroy $ \function -> do
-                      unless (omitted == "name") $ withView "v2_registered" $ \name -> checked (c_duckdb_v2_scalar_function_set_name function (coerce name))
+                      unless (omitted == "name") $ withView "v2_registered" $ \name nameLen -> checked (c_duckdb_v2_scalar_function_set_name function name nameLen)
                       unless (omitted == "exec callback") $ checked (c_duckdb_v2_scalar_function_set_exec_callback function executePtr)
                       signature <- output (c_duckdb_v2_scalar_function_get_signature function)
                       unless (omitted == "return type") $ checked (c_duckdb_v2_function_signature_set_return_type signature (concrete omitted))
-                      forM_ (parametersWithout omitted) $ \(name, kind, defaulted) -> withView name $ \view ->
-                        checked (c_duckdb_v2_function_signature_add_parameter signature (coerce view) ty (if defaulted then one else coerce nullPtr) kind)
+                      forM_ (parametersWithout omitted) $ \(name, kind, defaulted) -> withView name $ \view viewLen ->
+                        checked (c_duckdb_v2_function_signature_add_parameter signature view viewLen ty (if defaulted then one else coerce nullPtr) kind)
                       c_duckdb_v2_connection_register_scalar_function conn function nullPtr
-                withView "v2_registered_type" $ \name -> do
-                  withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty (coerce name)) c_duckdb_v2_logical_type_destroy $ \alias ->
+                withView "v2_registered_type" $ \name nameLen -> do
+                  withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty name nameLen) c_duckdb_v2_logical_type_destroy $ \alias ->
                     eachPartRequired ["source type", "target type", "exec callback", "concrete type", "own factory"] $ \omitted ->
                       withHandle (c_duckdb_v2_cast_function_create (creator omitted)) c_duckdb_v2_cast_function_destroy $ \function -> do
                         unless (omitted == "source type") $ checked (c_duckdb_v2_cast_function_set_source_type function (concrete omitted))
@@ -541,16 +539,16 @@ testRegistrationFailures = do
                         c_duckdb_v2_connection_register_cast_function conn function nullPtr
                   eachPartRequired ["name", "base type", "concrete type", "own factory"] $ \omitted ->
                     withHandle (c_duckdb_v2_custom_type_create (creator omitted)) c_duckdb_v2_custom_type_destroy $ \custom -> do
-                      unless (omitted == "name") $ checked (c_duckdb_v2_custom_type_set_name custom (coerce name))
+                      unless (omitted == "name") $ checked (c_duckdb_v2_custom_type_set_name custom name nameLen)
                       unless (omitted == "base type") $ checked (c_duckdb_v2_custom_type_set_base_type custom (concrete omitted))
                       c_duckdb_v2_connection_register_custom_type conn custom nullPtr
                 -- Registration casts the text of the default value to BIGINT. The part "default value that casts" gives a text that does not cast.
                 let option omitted = withHandle (c_duckdb_v2_custom_option_create (creator omitted)) c_duckdb_v2_custom_option_destroy $ \custom -> do
-                      unless (omitted == "name") $ withView "v2_registered_option" $ \name -> checked (c_duckdb_v2_custom_option_set_name custom (coerce name))
+                      unless (omitted == "name") $ withView "v2_registered_option" $ \name nameLen -> checked (c_duckdb_v2_custom_option_set_name custom name nameLen)
                       unless (omitted == "type or default value") $ do
                         checked (c_duckdb_v2_custom_option_set_type custom ty)
-                        withView (if omitted == "default value that casts" then "five" else "5") $ \text ->
-                          withHandle (c_duckdb_v2_value_create_varchar factory text) c_duckdb_v2_value_destroy $ \value ->
+                        withView (if omitted == "default value that casts" then "five" else "5") $ \text textLen ->
+                          withHandle (c_duckdb_v2_value_create_varchar factory text textLen) c_duckdb_v2_value_destroy $ \value ->
                             checked (c_duckdb_v2_custom_option_set_default_value custom value)
                       c_duckdb_v2_connection_register_custom_option conn custom nullPtr
                 eachPartRequired ["name", "type or default value", "default value that casts", "own factory"] option
@@ -564,8 +562,8 @@ testConfigFailures = withInstance $ \instanceHandle ->
   withHandle (c_duckdb_v2_connection_create instanceHandle) c_duckdb_v2_connection_destroy $ \conn -> do
     instanceConfig <- output (c_duckdb_v2_instance_get_config instanceHandle)
     config <- output (c_duckdb_v2_connection_get_config conn)
-    let write target name setting scope = withView name $ \view -> withView setting $ \text ->
-          c_duckdb_v2_config_set_option_text target (coerce view) text scope nullPtr
+    let write target name setting scope = withView name $ \view viewLen -> withView setting $ \text textLen ->
+          c_duckdb_v2_config_set_option_text target view viewLen text textLen scope nullPtr
         rejected code = assertBool ("the write fails: " <> show code) (code /= DuckDBV2ErrorNone)
     write config "threads" "2" DuckDBV2SettingScopeGlobal >>= (@?= DuckDBV2ErrorNone)
     -- The header names ERROR_INPUT_INVALID for a scope that the option does not support. DuckDB reports a catalog
@@ -578,14 +576,14 @@ testConfigFailures = withInstance $ \instanceHandle ->
     write config "allow_unsigned_extensions" "true" DuckDBV2SettingScopeGlobal >>= rejected
     -- The write casts the value to the type of the option.
     factory <- output (c_duckdb_v2_connection_get_factory conn)
-    let writeValue setting = withView "threads" $ \name -> withView setting $ \text ->
-          withHandle (c_duckdb_v2_value_create_varchar factory text) c_duckdb_v2_value_destroy $ \value ->
-            c_duckdb_v2_config_set_option_value config (coerce name) value DuckDBV2SettingScopeGlobal nullPtr
+    let writeValue setting = withView "threads" $ \name nameLen -> withView setting $ \text textLen ->
+          withHandle (c_duckdb_v2_value_create_varchar factory text textLen) c_duckdb_v2_value_destroy $ \value ->
+            c_duckdb_v2_config_set_option_value config name nameLen value DuckDBV2SettingScopeGlobal nullPtr
     writeValue "3" >>= (@?= DuckDBV2ErrorNone)
     writeValue "three" >>= rejected
     readOption config "TimeZone" >>= (@?= ("UTC", DuckDBV2SettingScopeGlobal))
-    withView "v2_no_such_option" $ \name -> alloca $ \value -> alloca $ \scope -> do
+    withView "v2_no_such_option" $ \name nameLen -> alloca $ \value -> alloca $ \scope -> do
       poke value (coerce nullPtr)
-      code <- c_duckdb_v2_config_get_option_value config (coerce name) value scope nullPtr
+      code <- c_duckdb_v2_config_get_option_value config name nameLen value scope nullPtr
       c_duckdb_v2_value_destroy value >>= (@?= DuckDBV2ErrorNone)
       code @?= DuckDBV2ErrorInputInvalid

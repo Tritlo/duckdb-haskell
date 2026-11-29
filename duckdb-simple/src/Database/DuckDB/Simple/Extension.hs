@@ -158,8 +158,9 @@ runExtension initialize extension context err =
   runCallback (castPtr err) (initialize (Extension (DuckDBV2ExtensionHandle (castPtr extension)) (DuckDBV2ContextHandle (castPtr context))))
 
 -- | The registration target of the loading extension. Pass it to the
--- registration functions of the V2 modules, which take a 'RegistrationTarget'.
--- The typed functions of this module do not need it. The target is valid only
+-- registration functions that take a 'RegistrationTarget', for example those of
+-- the V2 modules and 'Database.DuckDB.Simple.Secret.registerSecretTypeOn'. The
+-- typed functions of this module do not need it. The target is valid only
 -- during 'runExtension'.
 extensionTarget :: Extension -> RegistrationTarget
 extensionTarget (Extension extension context) = ExtensionTarget extension context

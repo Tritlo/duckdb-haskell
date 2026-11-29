@@ -78,7 +78,7 @@ queryMetrics connection = withConnectionHandle connection \native ->
 -- @query_tree_optimizer@, @html@, @graphviz@, @yaml@, @mermaid@, or
 -- @no_output@, which renders nothing. An empty format selects the format of the
 -- @enable_profiling@ option, or a query tree when that option is @no_output@.
--- An unknown format raises 'SQLError'. Without profiling, the text is the note
+-- An unknown format raises t'SQLError'. Without profiling, the text is the note
 -- of DuckDB that profiling is disabled. Drain or close any active result first.
 profilingInformation :: Connection -> Text -> IO Text
 profilingInformation connection format = withConnectionHandle connection \native -> do

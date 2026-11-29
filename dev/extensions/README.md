@@ -1,6 +1,6 @@
 # Loadable Haskell extensions
 
-This directory contains a loadable Haskell example for the pinned DuckDB 2.0.1
+This directory contains a loadable Haskell example for the pinned DuckDB 2.1.0
 release. The example is not part of either Hackage package. The reusable
 `Database.DuckDB.Simple.Extension` helper and extension-mode FFI headers are
 part of the packages. The module's Haddock describes the entry point, typed
@@ -139,6 +139,10 @@ Fetch the verified native CLI and shared library for the pinned release:
 ```sh
 dev/fetch-duckdb.sh /tmp/duckdb-extension-native
 ```
+
+This step and `Pack.hs` need the 2.1.0 release archives in
+`duckdb-ffi/native.sha256`. Upstream has not published them yet. See
+[Pin updates](../../docs/duckdb-2.0.md#pin-updates).
 
 Read the target platform before packaging:
 

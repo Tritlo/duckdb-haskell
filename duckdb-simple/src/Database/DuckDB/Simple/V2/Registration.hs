@@ -245,9 +245,10 @@ aggregateCallbacks size initialize update combine finalize =
 -- | All table callbacks and the projection-pushdown setting.
 -- The claim-batch callback is part of the pinned unstable V2 API.
 --
--- A filter pushdown callback must not accept a BETWEEN predicate. DuckDB 2.0
--- merges two range comparisons on one column into one BETWEEN node, and the C API
--- has no call that reads whether a bound is inclusive
+-- A filter pushdown callback must not accept a BETWEEN node. For
+-- @c BETWEEN 201 AND 203@, DuckDB 2.1 calls the callback two times: first with
+-- an AND of @c >= 201@ and @c <= 203@, then with the BETWEEN node. The C API
+-- has no call that reads whether a bound of a BETWEEN node is inclusive
 -- (<https://github.com/duckdb/duckdb/issues/25391 DuckDB issue 25391>). DuckDB
 -- removes an accepted predicate from the query, so the scan returns wrong rows.
 data TableCallbacks = TableCallbacks

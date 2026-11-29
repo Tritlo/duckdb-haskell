@@ -86,7 +86,7 @@ data SecretConflict
 -- the secret that then exists. The secret function of the type and provider
 -- builds the stored secret from 'secretValues'. DuckDB ignores
 -- 'secretRedactedKeys' of the argument: the provider decides which keys are
--- redacted. A disabled @enable_external_access@ raises 'SQLError'.
+-- redacted. A disabled @enable_external_access@ raises t'SQLError'.
 createSecret :: Connection -> SecretConflict -> Secret -> IO Secret
 createSecret conn conflict description = withConnectionHandle conn \native -> withConnectionFactory native \factory -> do
   casts <- instanceCastFactory (connectionInstance conn)
@@ -234,7 +234,7 @@ writeKeys factory handle values redacted = do
     withText key \text textLength -> checked (c_duckdb_v2_secret_set_value handle text textLength native)
   forM_ redacted \key -> withText key \text textLength -> checked (c_duckdb_v2_secret_add_redacted_key handle text textLength)
 
--- | The string properties of a secret, in the order of the fields of 'Secret'.
+-- | The string properties of a secret, in the order of the fields of t'Secret'.
 properties :: [DuckDBV2SecretProperty]
 properties =
   [ DuckDBV2SecretPropertyType

@@ -31,10 +31,10 @@ universal Mach-O files.
 The footer uses the `C_STRUCT_UNSTABLE` ABI. DuckDB loads it only into the
 release named in its version field. The script reads that version from the
 release tags in `duckdb-ffi/native.sha256`. All archive records must name the
-same release. For the current pin, the field is `v2.0.1`. This binary release
-version is separate from the function-table version in the upstream headers,
-which is 2.0.0. The version is not an option, because the footer must
-match the native release.
+same release. For the 2.1.0 pin, the field is `v2.1.0` when `native.sha256`
+lists the 2.1.0 archives. This binary release version is separate from the
+function-table version in the upstream headers, which is still 2.0.0. The
+version is not an option, because the footer must match the native release.
 
 Each metadata field must contain at most 32 ASCII bytes. Required fields must
 be nonempty and must not contain NUL. The script rejects input that already has
@@ -43,7 +43,7 @@ refuses to overwrite any existing output. Remove an old output explicitly
 before packaging it again.
 
 The 534-byte suffix follows the pinned DuckDB
-[`scripts/append_metadata.cmake`](https://github.com/duckdb/duckdb/blob/8d78114e90a53823803660bf821f6073ac87da8c/scripts/append_metadata.cmake):
+[`scripts/append_metadata.cmake`](https://github.com/duckdb/duckdb/blob/c3bea7d613bd28a9ef7408b12d55e2134ba2e83a/scripts/append_metadata.cmake):
 a 22-byte custom-section prefix, eight reversed 32-byte metadata fields, and a
 256-byte zero signature. The fields record metadata format `4`, platform,
 DuckDB version, extension version, ABI type, and three empty reserved fields.

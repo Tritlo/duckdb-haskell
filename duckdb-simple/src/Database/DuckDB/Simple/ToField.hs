@@ -597,9 +597,12 @@ integerBinding binds an Integer or a Natural parameter with this rule:
   SQLError with the type ErrorTypeConversion. Each other parameter, and a
   parameter with no known type, gets a BIGNUM value.
 
-- Why a HUGEINT. HUGEINT and UHUGEINT support casts to DECIMAL. BIGNUM
-  has no cast to DECIMAL. The binding uses HUGEINT within its range and
-  checks the parameter range before it binds a larger integer.
+- Why a HUGEINT. HUGEINT and UHUGEINT support casts to DECIMAL. DuckDB 2.0
+  had no cast from BIGNUM to DECIMAL. The binding uses HUGEINT within its
+  range and checks the parameter range before it binds a larger integer.
+  TODO: DuckDB 2.1 casts BIGNUM to DECIMAL with a range check, and a DECIMAL
+  wider than 38 digits can hold a value outside the HUGEINT range. Bind such
+  a value to a wide DECIMAL parameter as a BIGNUM.
 
 - Why the binding reads the parameter type only outside the HUGEINT range. A
   read of the parameter type runs the binder of DuckDB. See

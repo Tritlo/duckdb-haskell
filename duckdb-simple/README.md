@@ -11,7 +11,7 @@ precision and with a time zone, blobs, enums, bit strings, and bignums.
 
 The backend uses the generated DuckDB V2 API. Upstream marks the complete V2
 API as unstable: "The C API v2 is not yet stable. Its interface may change in
-upcoming releases." This release therefore requires exactly DuckDB 2.0.1.
+upcoming releases." This release therefore requires exactly DuckDB 2.1.0.
 Creating an environment checks the loaded library version and raises `SQLError`
 on a mismatch. A native library missing required V2 symbols can fail to link
 before this check runs.
@@ -44,6 +44,22 @@ DuckDB can keep an instance alive that `createInstance` did not create. In
 that case, `closeEnvironment` raises an `SQLError` and keeps the environment open.
 Closing an instance closes its connections and statements. Each close operation
 is idempotent. `open` and `withConnection` continue to create private parents.
+
+Each instance has an object cache. `cachedObject` from
+`Database.DuckDB.Simple.ObjectCache` gives the value of a key in that cache.
+When the cache has no value of the type under the key, it runs the action and
+keeps the result. Two threads that ask for the same key at the same time run
+the action one time. Each Haskell type has its own keys. A value stays until
+`deleteCachedObject` removes it or the instance closes. An exception in the
+action keeps no value and raises an `SQLError`. Use `contextCachedObject` in a
+callback.
+
+```haskell
+withEnvironment $ \environment ->
+  withInstance environment [] $ \instance_ -> do
+    _ <- cachedObject instance_ "answer" (pure (42 :: Int))
+    cachedObject instance_ "answer" (pure (0 :: Int)) -- 42: the second action does not run
+```
 
 ## V2 facilities
 
@@ -94,7 +110,12 @@ is idempotent. `open` and `withConnection` continue to create private parents.
   macro builder to a configuration action.
 - `V2.FunctionDocs` sets descriptions, examples, and categories on function
   builders.
-- `QueryMetrics` enables profiling and copies query and operator metric trees.
+- `QueryMetrics` enables profiling, copies query and operator metric trees,
+  and renders a profile as text. See [Query profiles](#query-profiles).
+- `Secret` creates and reads secrets and registers secret types. See
+  [Secrets](#secrets).
+- `ObjectCache` keeps Haskell values in the object cache of an instance. See
+  [Shared environments and instances](#shared-environments-and-instances).
 - `Internal.withCollectionStatement` binds native column collections as named
   table inputs for one scoped prepared-statement action. The caller retains the
   collections.
@@ -177,8 +198,9 @@ BIGNUM value, or raises an error, depending on its size and target type:
 note 1 of [Types](#types) gives the rule.
 
 A `BigNum` value, and a `SizedArray` or a list of `BigNum` values, use checked
-casts for integer targets. BIGNUM has no cast to DECIMAL. A `SizedArray` or a
-list of `Integer` or `Natural` values takes the element type of its target when
+casts for integer targets. DuckDB 2.1 also casts BIGNUM to DECIMAL with a
+range check. A `SizedArray` or a list of `Integer` or `Natural` values takes
+the element type of its target when
 that type is an integer type or DECIMAL. For each other target, and for a parameter
 with no known type, a `SizedArray`, a list, or a `Map` of `Integer` or `Natural`
 values takes the type that its elements give, as a scalar `Integer` and a SQL
@@ -423,7 +445,7 @@ Notes:
    that has no integer or DECIMAL type. For each other integer or DECIMAL
    parameter, it raises an `SQLError` of the type `ErrorTypeConversion`. Bind a
    `BigNum` to bind a BIGNUM value in each case. [Querying Data](#querying-data)
-   describes the casts from BIGNUM in DuckDB 2.0.1, and the rule for
+   describes the casts from BIGNUM, and the rule for
    a list, a `SizedArray`, or a `Map` of `Integer` values.
 2. The value 0 reads as `False`, and each other value reads as `True`.
 3. "Each integer type" is TINYINT to UHUGEINT. A value that the Haskell type
@@ -525,9 +547,10 @@ Notes:
     arithmetic stays HUGEINT and raises an error on overflow. DuckDB casts a
     non-negative integer literal to a UHUGEINT argument, but no signed column or
     typed value without an explicit cast. `sum()` over a UHUGEINT column gives a
-    DOUBLE value, and so do UHUGEINT + INTEGER and HUGEINT + UHUGEINT for
-    columns and typed values. A `SizedArray` field declares the ARRAY of its
-    size (see note 8). A `duckLogicalType`
+    UHUGEINT value and raises an error on overflow. UHUGEINT + INTEGER and
+    HUGEINT + UHUGEINT give a DOUBLE value for columns and typed values. A
+    `SizedArray` field declares the ARRAY of its size (see note 8). A
+    `duckLogicalType`
     that gives a `LogicalTypeAlias`, for example
     `LogicalTypeAlias "JSON" (LogicalTypeScalar LogicalTypeIdVarchar)`, declares
     that alias type in a typed registration and in a parameter, and a value of
@@ -648,7 +671,7 @@ where DuckDB gives another type for the same input, for example a UNION tag that
 is not a member, a leaf built from another type, a STRUCT field that does not
 match its type, or a blank GEOMETRY or GEOGRAPHY CRS label. Examples are a
 VARIANT object with two equal keys, a registration with an argument type that
-the library cannot read, and a DECIMAL width above 38.
+the library cannot read, and a DECIMAL width of 0 or a scale above the width.
 
 A statement in a callback that waits for a connection lock longer than
 `connectionCallbackLockWait` raises an `SQLError` of the type
@@ -907,7 +930,7 @@ When their types are different, DuckDB uses their common type: `{'a': 1}` and
 `{'b': 2}` give `STRUCT(a INTEGER, b INTEGER)[]`, with NULL for a field that an
 element does not have. A `BIGINT` field and a `DOUBLE` field give a `DOUBLE`
 field, so `9007199254740993` becomes `9007199254740992.0`, as in SQL.
-DuckDB 2.0.1 also merges UNION members. For example, `UNION(a INTEGER)` and
+DuckDB also merges UNION members. For example, `UNION(a INTEGER)` and
 `UNION(b VARCHAR)` give `UNION(a INTEGER, b VARCHAR)`. Matching members use
 the common type of their payloads. This rule also applies inside nested
 collections and to the values of a `Map`. Elements
@@ -1160,6 +1183,22 @@ success or an exception. The accumulator determines Haskell memory use.
 - `execute` returns the number of affected rows. Use SQL `RETURNING` clauses
   when you need generated identifiers.
 
+### Query profiles
+
+`Database.DuckDB.Simple.QueryMetrics` reads the profile of the last query on a
+connection. Call `enableProfiling conn True` first. `queryMetrics` copies the
+metric tree. `profilingInformation` renders the profile as the profiler of
+DuckDB prints it. Its second argument names the format, for example `json`,
+`text`, or `query_tree`. An empty format selects the format of the
+`enable_profiling` option, or a query tree when that option is `no_output`. An
+unknown format raises an `SQLError`. Drain or close any active result first.
+
+```haskell
+enableProfiling conn True
+_ <- query_ conn "SELECT count(*) FROM range(1000)" :: IO [Only Int64]
+profilingInformation conn "json" -- the profile as JSON text
+```
+
 ### Cursors and folds
 
 `fold`, `fold_`, and `foldNamed` decode one row at a time from DuckDB's result
@@ -1265,8 +1304,8 @@ VARIANT results decode to the `FieldValue` of the stored value. Existing
 `FromField` instances read scalar payloads. Objects decode to `FieldStruct`
 values with VARIANT fields in DuckDB's native key order (lexicographic).
 Arrays decode to `FieldList` and preserve element order.
-The decoder uses SQL type metadata and native casts. It preserves scalar types,
-precision, and nested values without reading DuckDB's private payload format.
+The decoder preserves scalar types, precision, and nested values without
+reading DuckDB's private payload format.
 
 ```haskell
 query_ conn "SELECT 42::BIGINT::VARIANT" :: IO [Only Int64]
@@ -1526,6 +1565,18 @@ succeeds. To replace a function, register the name again. `deleteFunction` has a
 GHC `WARNING` pragma, so each use causes a compile-time warning. A build with
 `-Werror` must allow that warning, for example with `-Wno-error=deprecations`.
 
+`createCollation` registers a Haskell function from text to text as a
+collation. `COLLATE name` then compares and sorts text by the result of the
+function: two texts are equal when the function gives the same result for
+them. The `Bool` argument tells whether the collation is combinable. A
+combinable collation can follow another collation, as in `COLLATE nfc.name`.
+DuckDB keeps the collation as a scalar function in the schema `collations`.
+
+```haskell
+createCollation conn "haskell_ci" False Text.toLower
+query_ conn "SELECT 'ABC' COLLATE haskell_ci = 'abc'" :: IO [Only Bool] -- [Only True]
+```
+
 A program that registers a callback, for example of a scalar function, a cast,
 an aggregate function, a table function, a COPY format, a replacement scan, a
 pragma, or a log sink, must be linked with `ghc-options: -threaded`. DuckDB can
@@ -1624,6 +1675,7 @@ import Database.DuckDB.Simple.Copy
 import Database.DuckDB.Simple.FromField (Field (..), FieldValue (..))
 import Database.DuckDB.Simple.Pragma (PragmaCallback (..), registerPragmaFunction)
 import Database.DuckDB.Simple.Registration
+import qualified Database.DuckDB.Simple.Secret as Secret
 ```
 
 The library has no typed cast in this release. The native optimizer can move a
@@ -1772,6 +1824,24 @@ A typed registration has more overhead for each row than raw vector access. Use
 scalar functions with a bind callback or variadic parameters. A typed table
 function has projection pushdown (see `createTableFunction` above), but no
 filter pushdown.
+
+### Secrets
+
+`Database.DuckDB.Simple.Secret` creates and reads DuckDB secrets, as
+`CREATE SECRET` and `duckdb_secrets()` do in SQL. `createSecret` creates a
+secret, `getSecret` copies a secret by name, and `lookupSecret` finds the
+secret of a type whose scope matches a path best. `registerSecretType` defines
+a secret type and its provider. `CREATE SECRET` of that type runs the Haskell
+function of the type. The function gives the keys to store and the keys that
+`duckdb_secrets()` hides.
+
+```haskell
+let tokenType = Secret.SecretType "haskell_token" "config" True [("token", TypeExpression "VARCHAR")] \request ->
+      pure (Secret.secretValues request, ["token"])
+Secret.registerSecretType conn tokenType
+_ <- execute_ conn "CREATE SECRET my_token (TYPE haskell_token, TOKEN 'abc')"
+Secret.getSecret conn "my_token" -- Just a secret with the values [("token", FieldText "abc")]
+```
 
 ### Optimizer statistics
 

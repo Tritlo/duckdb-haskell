@@ -35,6 +35,7 @@ module Database.DuckDB.Simple.ToField (
   duckdbColumnType,
   bindFieldBinding,
   renderFieldBinding,
+  fieldValueDuckValue,
 ) where
 
 import Control.Exception (bracket, mask_, onException)
@@ -536,6 +537,11 @@ bindFieldBinding stmt idx FieldBinding{fieldBindingValue} =
   withConnectionHandle (statementConnection stmt) \connection -> withConnectionFactory connection \factory ->
     let makeType rep = withInstanceHandle (connectionInstance (statementConnection stmt)) \inst -> bindingLogicalType factory inst rep
     in  bindDuckValue stmt idx (fieldBindingValue (ValueBuilder factory makeType) (preparedParameterType stmt idx))
+
+-- | Make a native value of a 'FieldValue' with a factory, as a parameter with
+-- no known type binds it. The caller owns the value.
+fieldValueDuckValue :: DuckDBV2FactoryHandle -> FieldValue -> IO DuckDBV2ValueHandle
+fieldValueDuckValue factory value = fieldBindingValue (toField value) (plainBuilder factory) (pure Nothing)
 
 -- | Render a bound parameter for error reporting.
 renderFieldBinding :: FieldBinding -> String

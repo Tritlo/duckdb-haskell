@@ -27,6 +27,7 @@ import Database.DuckDB.Simple.Internal (withBytes, withConnectionFactory, withCo
 import qualified Database.DuckDB.Simple.Logging as Logging
 import Database.DuckDB.Simple.LogicalRep (LogicalTypeRep (..), StructValue, UnionValue)
 import qualified Database.DuckDB.Simple.QueryMetrics as Metrics
+import qualified Database.DuckDB.Simple.Secret as Secret
 import qualified Database.DuckDB.Simple.V2.FunctionDocs as Docs
 import qualified Database.DuckDB.Simple.V2.Logging as V2Logging
 import qualified Database.DuckDB.Simple.V2.Pragma as Pragma
@@ -59,6 +60,7 @@ registrationTests =
     , testCase "aggregate registration cleanup follows callback ownership" testAggregateCleanup
     , testCase "table state and typed default parameter" testTable
     , testCase "a table function reports plan text and scan metrics" testTablePlanAndMetrics
+    , testCase "a Haskell secret type creates secrets that DuckDB stores and finds" testSecrets
     , testCase "custom type and normal and try cast" testCast
     , testCase "a composite value with a member of a custom type binds with no registered cast" testCastAliasMembers
     , testCase "a second cast for the same pair of types has no effect" testCastSecond
@@ -499,6 +501,38 @@ testTablePlanAndMetrics = withConnection ":memory:" \connection -> do
   assertBool (show scanned) (FieldWord64 7 `elem` scanned)
   where
     nodes node = node : concatMap nodes (Metrics.metricsChildren node)
+
+testSecrets :: Assertion
+testSecrets = withConnection ":memory:" \connection -> do
+  let secretType =
+        Secret.SecretType
+          { Secret.secretTypeName = "haskell_token"
+          , Secret.secretTypeProvider = "config"
+          , Secret.secretTypeDefault = True
+          , Secret.secretTypeParameters = [("token", R.TypeExpression "VARCHAR")]
+          , Secret.secretTypeCreate = \request ->
+              pure ([(key, upper value) | (key, value) <- Secret.secretValues request], ["token"])
+          }
+      upper (FieldText text) = FieldText (Text.toUpper text)
+      upper value = value
+  Secret.registerSecretType connection secretType
+  void (execute_ connection "CREATE SECRET from_sql (TYPE haskell_token, TOKEN 'abc', SCOPE 's3://bucket')")
+  Just stored <- Secret.getSecret connection "from_sql"
+  Secret.secretType stored @?= "haskell_token"
+  Secret.secretProvider stored @?= "config"
+  Secret.secretScope stored @?= ["s3://bucket"]
+  Secret.secretValues stored @?= [("token", FieldText "ABC")]
+  Secret.secretRedactedKeys stored @?= ["token"]
+  created <-
+    Secret.createSecret
+      connection
+      Secret.SecretConflictError
+      (Secret.secret "haskell_token"){Secret.secretName = "from_haskell", Secret.secretValues = [("token", FieldText "xyz")]}
+  Secret.secretValues created @?= [("token", FieldText "XYZ")]
+  fmap (Secret.secretName . fst) <$> Secret.lookupSecret connection "s3://bucket/key" "haskell_token" >>= (@?= Just "from_sql")
+  fmap (Secret.secretName . fst) <$> Secret.lookupSecret connection "gs://other" "haskell_token" >>= (@?= Just "from_haskell")
+  Secret.getSecret connection "missing" >>= (@?= Nothing)
+  query_ connection "SELECT name FROM duckdb_secrets() ORDER BY name" >>= (@?= map Only ["from_haskell", "from_sql" :: Text])
 
 testCast :: Assertion
 testCast = withConnection ":memory:" \connection -> do

@@ -265,6 +265,7 @@ testColumnTypeIds = withDirectory \directory -> withConnection ":memory:" \conne
     nested =
       [ LogicalTypeIdDecimal
       , LogicalTypeIdGeometry
+      , LogicalTypeIdGeography
       , LogicalTypeIdStruct
       , LogicalTypeIdList
       , LogicalTypeIdMap
@@ -306,6 +307,7 @@ testColumnTypeIds = withDirectory \directory -> withConnection ":memory:" \conne
       , ("HUGEINT", LogicalTypeIdHugeInt)
       , ("UUID", LogicalTypeIdUUID)
       , ("GEOMETRY", LogicalTypeIdGeometry)
+      , ("GEOGRAPHY", LogicalTypeIdGeography)
       , ("STRUCT(a INTEGER)", LogicalTypeIdStruct)
       , ("INTEGER[]", LogicalTypeIdList)
       , ("MAP(INTEGER, VARCHAR)", LogicalTypeIdMap)

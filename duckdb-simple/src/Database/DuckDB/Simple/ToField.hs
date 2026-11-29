@@ -68,7 +68,7 @@ import Database.DuckDB.Simple.FromField (
   TimeWithZone (..),
   sizedArrayToArray,
  )
-import Database.DuckDB.Simple.Geometry (RawGeometry (..))
+import Database.DuckDB.Simple.Geometry (RawGeography (..), RawGeometry (..))
 import Database.DuckDB.Simple.Internal (
   Statement (..),
   connectionInstance,
@@ -148,10 +148,10 @@ class (DuckDBColumnType a) => ToDuckValue a where
   --     alive until you destroy the value. This is a rule of the library. The
   --     header says that a factory is valid for as long as its owner is. The
   --     header gives no rule for a value after the owner of its factory ends.
-  --     A value with a GEOMETRY type that has a CRS needs the factory of a
-  --     connection or of a callback context, because the factory of an
-  --     instance cannot make that type. Use 'ToField' to resolve a custom CRS
-  --     label when binding a parameter.
+  --     A value with a GEOMETRY or GEOGRAPHY type that has a CRS needs the
+  --     factory of a connection or of a callback context, because the factory
+  --     of an instance cannot make that type. Use 'ToField' to resolve a
+  --     custom CRS label when binding a parameter.
   toDuckValue :: ValueFactory -> a -> IO NativeValue
 
 valueBinding :: String -> (DuckDBV2FactoryHandle -> IO DuckDBV2ValueHandle) -> FieldBinding
@@ -784,6 +784,15 @@ instance ToField RawGeometry where
       ("<geometry length=" <> show (BS.length rawGeometryWKB) <> ">")
       \builder -> rawGeometryDuckValue builder rawGeometryCRS raw
 
+-- | Bind the WKB bytes as a GEOGRAPHY value with the CRS of the raw geography.
+-- DuckDB then casts the value to the type of the parameter. See
+-- Note [Raw GEOMETRY parameters].
+instance ToField RawGeography where
+  toField raw@RawGeography{rawGeographyWKB, rawGeographyCRS} =
+    builderValueBinding
+      ("<geography length=" <> show (BS.length rawGeographyWKB) <> ">")
+      \builder -> rawGeographyDuckValue builder rawGeographyCRS raw
+
 -- | Bind a logical type as a SQL @TYPE@ value.
 instance ToField LogicalTypeRep where
   toField rep = builderValueBinding (Text.unpack (logicalTypeSQL rep)) (`typeDuckValue` rep)
@@ -907,7 +916,8 @@ instance (DuckDBColumnType k, DuckDBColumnType v, ToField k, ToField v) => ToFie
 -- has the DuckDB type of the constructor. 'FieldHugeInt' and 'FieldUHugeInt'
 -- bind as HUGEINT and UHUGEINT. 'FieldNull' binds as NULL. 'FieldStruct',
 -- 'FieldTuple', and 'FieldUnion' bind with their own types. 'FieldGeometry'
--- binds as a GEOMETRY with its CRS.
+-- binds as a GEOMETRY with its CRS, and 'FieldGeography' as a GEOGRAPHY with its
+-- CRS.
 --
 -- 'FieldList', 'FieldArray', and 'FieldMap' read the parameter type, and take
 -- the element type that their elements give. See
@@ -956,6 +966,7 @@ instance ToField FieldValue where
     FieldBool v -> toField v
     FieldBlob v -> toField v
     FieldGeometry v -> toField v
+    FieldGeography v -> toField v
     FieldDate v -> toField v
     FieldTime v -> toField v
     FieldTimestamp v -> toField v
@@ -1720,6 +1731,7 @@ fieldValueWithTypeDuckValue builder@ValueBuilder{builderFactory = factory, build
   (LogicalTypeScalar dtype, _) -> scalarFieldValueDuckValue factory dtype value
   (LogicalTypeCollatedVarchar _, FieldText text) -> textDuckValue factory text
   (LogicalTypeGeometry crs, FieldGeometry raw) -> rawGeometryDuckValue builder crs raw
+  (LogicalTypeGeography crs, FieldGeography raw) -> rawGeographyDuckValue builder crs raw
   (LogicalTypeDecimal width scale, FieldDecimal decimal@DecimalValue{decimalWidth, decimalScale})
     | width == decimalWidth && scale == decimalScale -> decimalDuckValue factory decimal
   (LogicalTypeList child, FieldList values) -> sequenceValue c_duckdb_v2_value_create_list child values
@@ -1766,6 +1778,7 @@ scalarFieldValueDuckValue factory dtype value = case (dtype, value) of
   (LogicalTypeIdBlob, FieldBlob b) -> blobDuckValue factory b
   -- The type id has no CRS. See Note [Raw GEOMETRY parameters].
   (LogicalTypeIdGeometry, FieldGeometry raw) -> rawGeometryDuckValue (plainBuilder factory) Nothing raw
+  (LogicalTypeIdGeography, FieldGeography raw) -> rawGeographyDuckValue (plainBuilder factory) Nothing raw
   (LogicalTypeIdUUID, FieldUUID u) -> uuidDuckValue factory u
   (LogicalTypeIdBit, FieldBit bits) -> bitDuckValue factory bits
   (LogicalTypeIdDate, FieldDate d) -> dateDuckValue factory d
@@ -1873,13 +1886,27 @@ typeMismatch expected actual = throwInvalidArgument ("cannot encode a value of t
 -- Note [Raw GEOMETRY parameters], and Note [User casts and the casts of the library] in
 -- "Database.DuckDB.Simple.Materialize".
 rawGeometryDuckValue :: ValueBuilder -> Maybe Text -> RawGeometry -> IO DuckDBV2ValueHandle
-rawGeometryDuckValue ValueBuilder{builderFactory = factory, builderType = makeType} crs RawGeometry{rawGeometryWKB, rawGeometryCRS} = do
-  when (rawGeometryCRS /= crs) $
-    throwInvalidArgument ("a GEOMETRY value with " <> describeCRS rawGeometryCRS <> " cannot bind as a GEOMETRY with " <> describeCRS crs)
-  bracket (makeType (LogicalTypeGeometry crs)) destroyLogicalType \logical ->
-    bracket (blobDuckValue factory rawGeometryWKB) destroyValue \blob ->
+rawGeometryDuckValue builder crs RawGeometry{rawGeometryWKB, rawGeometryCRS} =
+  wkbDuckValue LogicalTypeGeometry builder crs rawGeometryWKB rawGeometryCRS
+
+-- | Construct a GEOGRAPHY value of the declared CRS from a raw geography, as
+-- 'rawGeometryDuckValue' constructs a GEOMETRY value.
+rawGeographyDuckValue :: ValueBuilder -> Maybe Text -> RawGeography -> IO DuckDBV2ValueHandle
+rawGeographyDuckValue builder crs RawGeography{rawGeographyWKB, rawGeographyCRS} =
+  wkbDuckValue LogicalTypeGeography builder crs rawGeographyWKB rawGeographyCRS
+
+-- | Cast WKB bytes with a CRS to a type of the declared CRS. The first argument
+-- makes the type from a CRS: 'LogicalTypeGeometry' or 'LogicalTypeGeography'.
+-- The CRS of the value must be the declared CRS.
+wkbDuckValue :: (Maybe Text -> LogicalTypeRep) -> ValueBuilder -> Maybe Text -> BS.ByteString -> Maybe Text -> IO DuckDBV2ValueHandle
+wkbDuckValue spatialType ValueBuilder{builderFactory = factory, builderType = makeType} crs wkb valueCRS = do
+  when (valueCRS /= crs) $
+    throwInvalidArgument ("a " <> kind <> " value with " <> describeCRS valueCRS <> " cannot bind as a " <> kind <> " with " <> describeCRS crs)
+  bracket (makeType (spatialType crs)) destroyLogicalType \logical ->
+    bracket (blobDuckValue factory wkb) destroyValue \blob ->
       defaultCast factory blob logical
   where
+    kind = logicalTypeSQL (spatialType Nothing)
     describeCRS = maybe "no CRS" (("the CRS " <>) . quotedCRS)
 
 -- | Put a CRS between single quotes for an error message.
@@ -1934,6 +1961,16 @@ bytes. Import can normalize other input: big-endian WKB and EWKB become
 little-endian ISO WKB. It rejects collections with different Z/M member
 layouts. GeometryRegressionTests.hs covers result rebinding, top-level CRS
 casts, composite CRS mismatches, and nested typed NULLs.
+
+RawGeography and FieldGeography follow the same rules for GEOGRAPHY.
+rawGeographyDuckValue casts a BLOB of the bytes to the declared GEOGRAPHY type.
+DuckDB has the same CRS casts for GEOGRAPHY as for GEOMETRY, and the same
+binder error for another CRS. The BLOB cast to GEOGRAPHY also checks the range
+of each coordinate. For a longitude outside [-180, 180] or a latitude outside
+[-90, 90], the default cast raises "Invalid Input Error: Failed to cast value:
+Could not convert BLOB to GEOGRAPHY: coordinates are outside the canonical
+ranges ...". RawGeography has no DuckDBColumnType or ToDuckValue instance, for
+the reason above.
 -}
 
 -- | Cast the payload to VARIANT with the default cast of DuckDB. See
@@ -1972,8 +2009,10 @@ instance ToDuckValue Variant where
 -- Note [Nanosecond parameters].
 -- The C API cannot construct a nonempty object whose keys are all empty.
 -- DuckDB 2.0 treats that STRUCT type as a tuple and casts it to a VARIANT array.
--- A raw geometry without a CRS uses GEOMETRY. See Note [Raw GEOMETRY parameters].
--- A VARIANT cannot keep TYPE, UNION, MAP, ENUM, or the CRS of a geometry.
+-- A raw geometry without a CRS uses GEOMETRY, and a raw geography without a CRS
+-- uses GEOGRAPHY. See Note [Raw GEOMETRY parameters].
+-- A VARIANT cannot keep TYPE, UNION, MAP, ENUM, or the CRS of a geometry or a
+-- geography.
 -- Each of these payloads raises an error at each depth.
 variantPayloadType :: FieldValue -> IO (LogicalTypeRep, FieldValue)
 variantPayloadType value = case value of
@@ -2027,6 +2066,11 @@ variantPayloadType value = case value of
       ("the GEOMETRY value with the CRS " <> quotedCRS crs)
       "a VARIANT does not keep the CRS of a GEOMETRY"
   FieldGeometry{} -> pure (LogicalTypeGeometry Nothing, value)
+  FieldGeography RawGeography{rawGeographyCRS = Just crs} ->
+    rejectPayload
+      ("the GEOGRAPHY value with the CRS " <> quotedCRS crs)
+      "a VARIANT does not keep the CRS of a GEOGRAPHY"
+  FieldGeography{} -> pure (LogicalTypeGeography Nothing, value)
   FieldMap{} -> rejectPayload "a MAP value" "a VARIANT stores a MAP as a list of key and value objects"
   FieldEnum{} -> rejectPayload "an ENUM value" "a VARIANT stores an ENUM as its text"
   where

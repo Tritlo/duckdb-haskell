@@ -46,6 +46,7 @@ import Database.DuckDB.Simple.Element (
 import Database.DuckDB.Simple.FromField (
   DecimalValue (..),
   FieldValue (..),
+  RawGeography (..),
   RawGeometry (..),
  )
 import Database.DuckDB.Simple.LogicalRep (
@@ -70,7 +71,7 @@ import GHC.Records (getField)
 type VectorReader = DuckDBV2VectorHandle -> IO (Int -> IO FieldValue)
 
 -- | Readers that need state outside the vector. Type metadata and VARIANT
--- need a factory, and GEOMETRY needs a factory for casts. See
+-- need a factory, and GEOMETRY and GEOGRAPHY need a factory for casts. See
 -- Note [Type trees] and Note [VARIANT decoding].
 data FallbackReaders = FallbackReaders
   { typeReader :: DuckDBV2LogicalTypeHandle -> IO LogicalTypeRep
@@ -370,6 +371,7 @@ prepareValueReader
 prepareValueReader readers tree labels dtype vector dataPtr validity = case dtype of
   DuckDBV2LogicalTypeIdVariant -> variantReader readers vector
   DuckDBV2LogicalTypeIdGeometry -> geometryReader readers vector
+  DuckDBV2LogicalTypeIdGeography -> geometryReader readers vector
   DuckDBV2LogicalTypeIdType ->
     pure $ whenValid FieldType \row ->
       bracket (output (c_duckdb_v2_vector_get_value vector (fromIntegral row))) destroyValue \value ->
@@ -432,7 +434,8 @@ cast functions and settings". It also says that the factory of an instance
 The library runs casts of DuckDB for its own work. A user cast does not change
 their result:
 
-- Reads. prepareGeometryReader casts a GEOMETRY vector to BLOB. A result, the
+- Reads. prepareGeometryReader casts a GEOMETRY or GEOGRAPHY vector to BLOB.
+  The rules of this item for GEOMETRY also apply to GEOGRAPHY. A result, the
   value of an option (getConfigValue), and the default value of an option
   (getConfigDefaultValue) read a GEOMETRY value with the factory of the
   instance, and so does queryMetrics. Callbacks registered on a connection
@@ -449,20 +452,22 @@ their result:
   remove the intermediate BLOB cast.
 - readVariant converts a VARIANT value with duckdb_v2_value_variant_to_value,
   which runs no cast. It reads a GEOMETRY payload with the factory of the read.
-- Values. rawGeometryDuckValue casts BLOB to GEOMETRY, the ToDuckValue instance
-  of Geometry casts VARCHAR to GEOMETRY, enumDuckValue casts VARCHAR to ENUM,
-  and variantDuckValue casts its payload to VARIANT
+- Values. rawGeometryDuckValue and rawGeographyDuckValue cast BLOB to GEOMETRY
+  and GEOGRAPHY, the ToDuckValue instance of Geometry casts VARCHAR to
+  GEOMETRY, enumDuckValue casts VARCHAR to ENUM, and variantDuckValue casts its
+  payload to VARIANT
   ("Database.DuckDB.Simple.ToField"). defaultCast writes each value to a
   one-row vector of the target type and reads it back. vector_set_value uses
   "the non-strict default cast". This is the documented cell writer for
-  GEOMETRY and VARIANT, which have no committed view layout. For ENUM, it avoids
+  GEOMETRY, GEOGRAPHY, and VARIANT, which have no committed view layout. For ENUM, it avoids
   value_cast, which includes registered casts. A VARCHAR-to-ENUM user cast
   must not change the label of a FieldEnum. The factory resolves the target
-  type. Only a connection or callback factory can construct a GEOMETRY
-  type with a CRS. See Note [Raw GEOMETRY parameters] in
+  type. Only a connection or callback factory can construct a GEOMETRY or
+  GEOGRAPHY type with a CRS. See Note [Raw GEOMETRY parameters] in
   "Database.DuckDB.Simple.ToField". UNION values use a vector to preserve the
   explicit member tag. See Note [UNION values] in that module.
-- The bind-time CRS query passes a BLOB literal to ST_GeomFromWKB and binds
+- The bind-time CRS query passes a BLOB literal to ST_GeomFromWKB or
+  ST_GeogFromWKB and binds
   the label as VARCHAR. It needs no user cast. See Note [Bind-time CRS types] in
   "Database.DuckDB.Simple.V2.LogicalRep".
 
@@ -475,8 +480,9 @@ the same pair changes their result:
   The library does not choose them.
 -}
 
--- | Copy the WKB bytes and CRS of every GEOMETRY row in a vector. GEOMETRY has
--- no committed vector layout, so a cast to BLOB reads the rows. The reader takes
+-- | Copy the WKB bytes and CRS of every GEOMETRY or GEOGRAPHY row in a vector.
+-- A GEOGRAPHY row gives 'FieldGeography'. These types have no committed vector
+-- layout, so a cast to BLOB reads the rows. The reader takes
 -- logical rows. See Note [Vector flatten]. With the factory of an instance, one
 -- native cast casts the vector. With the factory of a context, the default cast
 -- of 'withDefaultCastVector' casts each row. See
@@ -484,9 +490,10 @@ the same pair changes their result:
 prepareGeometryReader :: ReadFactory -> DuckDBV2VectorHandle -> IO (Int -> IO FieldValue)
 prepareGeometryReader readFactory vector = do
   -- See Note [Type aliases] in "Database.DuckDB.Simple.LogicalRep".
-  crs <-
+  field <-
     withVectorType vector logicalTypeToBaseRep >>= \case
-      LogicalTypeGeometry value -> pure value
+      LogicalTypeGeometry crs -> pure (FieldGeometry . (`RawGeometry` crs))
+      LogicalTypeGeography crs -> pure (FieldGeography . (`RawGeography` crs))
       _ -> throwInternalError (Text.pack "invalid GEOMETRY type")
   size <- output (c_duckdb_v2_vector_get_size vector)
   let count = fromIntegral size
@@ -514,7 +521,7 @@ prepareGeometryReader readFactory vector = do
             readBlobs
   let rows = listArray (0, count - 1) blobs :: Array Int FieldValue
   pure \row -> case rows ! row of
-    FieldBlob bytes -> pure (FieldGeometry (RawGeometry bytes crs))
+    FieldBlob bytes -> pure (field bytes)
     FieldNull -> pure FieldNull
     _ -> throwInternalError (Text.pack "GEOMETRY cast did not produce a BLOB")
 

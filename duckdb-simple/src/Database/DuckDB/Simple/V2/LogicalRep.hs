@@ -85,6 +85,9 @@ convertLogicalType factory dictionary logical = do
         bracket (output (c_duckdb_v2_value_get_type value)) destroyLogicalType (convertLogicalType factory dictionary)
       string index = parameter index \_ value -> outputText (c_duckdb_v2_value_get_varchar value)
       count = output (c_duckdb_v2_logical_type_get_param_count logical) >>= word64ToInt
+      crs = do
+        size <- count
+        if size == 0 then pure Nothing else Just <$> string 0
       fields make = do
         size <- count
         listArray (0, size - 1)
@@ -95,9 +98,8 @@ convertLogicalType factory dictionary logical = do
                 pure (make name rep)
             )
   base <- case dtype of
-    DuckDBV2LogicalTypeIdGeometry -> do
-      size <- count
-      LogicalTypeGeometry <$> if size == 0 then pure Nothing else Just <$> string 0
+    DuckDBV2LogicalTypeIdGeometry -> LogicalTypeGeometry <$> crs
+    DuckDBV2LogicalTypeIdGeography -> LogicalTypeGeography <$> crs
     DuckDBV2LogicalTypeIdStruct -> LogicalTypeStruct <$> fields StructField
     DuckDBV2LogicalTypeIdTuple -> LogicalTypeTuple <$> fields (\_ rep -> rep)
     DuckDBV2LogicalTypeIdVarchar -> do
@@ -142,8 +144,9 @@ convertLogicalType factory dictionary logical = do
 
 -- | Construct an owned logical type through a borrowed native factory.
 -- Keep the owner of the factory alive until you destroy the type.
--- CRS labels must be recognized by the native type constructor. Use the resolver
--- in 'logicalTypeFromRepWith' for SQL-derived types with arbitrary CRS labels.
+-- CRS labels of GEOMETRY and GEOGRAPHY must be recognized by the native type
+-- constructor. Use the resolver in 'logicalTypeFromRepWith' for SQL-derived
+-- types with arbitrary CRS labels.
 -- 'Database.DuckDB.Simple.V2.Registration.withTypeDeclaration' constructs the type for an action and then destroys it.
 --
 -- > bracket (logicalTypeFromRep factory (LogicalTypeList (LogicalTypeScalar LogicalTypeIdBigInt))) destroyLogicalType (logicalTypeToRep factory)
@@ -172,18 +175,13 @@ logicalTypeFromRepWith factory resolve = create
     create rep = resolve rep >>= maybe (constructRep rep) pure
     constructRep = \case
       LogicalTypeScalar LogicalTypeIdVariant -> fromName (Text.pack "VARIANT")
-      LogicalTypeScalar LogicalTypeIdGeometry -> fromText (Text.pack "GEOMETRY")
+      LogicalTypeScalar LogicalTypeIdGeometry -> crsType LogicalTypeIdGeometry Nothing
+      LogicalTypeScalar LogicalTypeIdGeography -> crsType LogicalTypeIdGeography Nothing
       LogicalTypeScalar LogicalTypeIdSQLNull -> fromName (Text.pack "NULL")
       LogicalTypeScalar dtype -> construct (logicalTypeIdToNative dtype) [] []
       LogicalTypeCollatedVarchar collation -> construct DuckDBV2LogicalTypeIdVarchar [Text.pack "collation"] [text collation]
-      LogicalTypeGeometry Nothing -> fromText (Text.pack "GEOMETRY")
-      LogicalTypeGeometry (Just crs) ->
-        directGeometryType factory crs
-          >>= maybe
-            ( throwInvalidArgument
-                (Text.pack "DuckDB did not preserve the requested GEOMETRY CRS; use a recognized identifier or a complete CRS definition")
-            )
-            pure
+      LogicalTypeGeometry crs -> crsType LogicalTypeIdGeometry crs
+      LogicalTypeGeography crs -> crsType LogicalTypeIdGeography crs
       LogicalTypeDecimal width scale -> do
         when (width < 1 || width > 38 || scale > width) $
           throwInvalidArgument (Text.pack "invalid DECIMAL width or scale")
@@ -216,6 +214,18 @@ logicalTypeFromRepWith factory resolve = create
           throwInvalidArgument (Text.pack "logical type name contains NUL")
         bracket (create base) destroyLogicalType \logical ->
           withText name (\chars count -> output (c_duckdb_v2_factory_create_type_with_alias factory logical chars count))
+    -- The id needs a parameter, so a type without a CRS comes from its text.
+    crsType ident Nothing = fromText (logicalTypeIdName ident)
+    crsType ident (Just crs) =
+      directCRSType factory ident crs
+        >>= maybe
+          ( throwInvalidArgument
+              ( Text.pack "DuckDB did not preserve the requested "
+                  <> logicalTypeIdName ident
+                  <> Text.pack " CRS; use a recognized identifier or a complete CRS definition"
+              )
+          )
+          pure
 
 -- | Reject a native count that does not fit a Haskell array index.
 word64ToInt :: (Integral a) => a -> IO Int
@@ -232,12 +242,14 @@ bindingLogicalType
   -> IO DuckDBV2LogicalTypeHandle
 bindingLogicalType factory instance_ = logicalTypeFromRepWith factory resolve
   where
-    resolve (LogicalTypeGeometry (Just crs)) = do
-      direct <- tryJust unrecognized (directGeometryType factory crs)
+    resolve (LogicalTypeGeometry (Just crs)) = resolveCRS LogicalTypeIdGeometry crs
+    resolve (LogicalTypeGeography (Just crs)) = resolveCRS LogicalTypeIdGeography crs
+    resolve _ = pure Nothing
+    resolveCRS ident crs = do
+      direct <- tryJust unrecognized (directCRSType factory ident crs)
       Just <$> case direct of
         Right (Just logical) -> pure logical
-        _ -> queryGeometryType crs instance_
-    resolve _ = pure Nothing
+        _ -> queryCRSType ident crs instance_
     unrecognized err
       | sqlErrorType err == Just ErrorQueryBinder
       , Just body <- sqlErrorBody err
@@ -255,34 +267,39 @@ Any other error from the native constructor propagates to the caller.
 
 The fallback opens a separate connection on the same instance. It cannot run
 SQL on the caller connection because the caller can have an active result.
-The query applies fully qualified built-ins to a WKB literal and the bound label.
+The query applies fully qualified built-ins to a WKB literal and the bound label:
+ST_GeomFromWKB for GEOMETRY and ST_GeogFromWKB for GEOGRAPHY, then ST_SetCRS.
+GEOGRAPHY has the same CRS rules and errors as GEOMETRY.
 The SELECT has a schema before its first execution step. Copy its field type
 while the schema is live. The helper can close without fetching a row.
 Typed NULLs and empty containers use the same resolver as nonempty values.
 -}
 
--- | Construct a CRS type directly. Return 'Nothing' if DuckDB drops its CRS.
--- Keep native errors so the binding resolver can select the unknown CRS error.
-directGeometryType :: DuckDBV2FactoryHandle -> Text -> IO (Maybe DuckDBV2LogicalTypeHandle)
-directGeometryType factory crs = mask_ do
-  validateGeometryCRS crs
+-- | Construct a GEOMETRY or GEOGRAPHY type with a CRS directly. Return
+-- 'Nothing' if DuckDB drops its CRS. Keep native errors so the binding resolver
+-- can select the unknown CRS error.
+directCRSType :: DuckDBV2FactoryHandle -> LogicalTypeId -> Text -> IO (Maybe DuckDBV2LogicalTypeHandle)
+directCRSType factory ident crs = mask_ do
+  validateCRS ident crs
   logical <- withText crs \text textLength ->
     bracket (output (c_duckdb_v2_value_create_varchar factory text textLength)) destroyValue \value ->
       with value \values ->
         output
-          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdGeometry (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr values) 1)
+          (c_duckdb_v2_factory_create_type_from_id factory (logicalTypeIdToNative ident) (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr values) 1)
   count <- output (c_duckdb_v2_logical_type_get_param_count logical) `onException` destroyLogicalType logical
   if count == 0 then destroyLogicalType logical >> pure Nothing else pure (Just logical)
 
--- | Reject CRS text that cannot identify a coordinate system.
-validateGeometryCRS :: Text -> IO ()
-validateGeometryCRS crs =
+-- | Reject CRS text that cannot identify a coordinate system. The error names
+-- the type id.
+validateCRS :: LogicalTypeId -> Text -> IO ()
+validateCRS ident crs =
   when (Text.all isSpace crs || Text.any (== '\0') crs) $
-    throwInvalidArgument (Text.pack "a GEOMETRY CRS must be nonblank and must not contain NUL")
+    throwInvalidArgument (Text.pack "a " <> logicalTypeIdName ident <> Text.pack " CRS must be nonblank and must not contain NUL")
 
--- | Read one owned GEOMETRY type from a short-lived helper connection.
-queryGeometryType :: Text -> DuckDBV2InstanceHandle -> IO DuckDBV2LogicalTypeHandle
-queryGeometryType crs instance_ = mask_ $
+-- | Read one owned GEOMETRY or GEOGRAPHY type from a short-lived helper
+-- connection. See Note [Bind-time CRS types].
+queryCRSType :: LogicalTypeId -> Text -> DuckDBV2InstanceHandle -> IO DuckDBV2LogicalTypeHandle
+queryCRSType ident crs instance_ = mask_ $
   bracket (output (c_duckdb_v2_connection_create instance_)) (destroy c_duckdb_v2_connection_destroy) \connection ->
     withSQLStatement connection sql \parsed -> withConnectionFactory connection \factory ->
       withText crs \name nameLength -> bracket (output (c_duckdb_v2_value_create_varchar factory name nameLength)) destroyValue \label ->
@@ -294,8 +311,10 @@ queryGeometryType crs instance_ = mask_ $
               bracket (output (c_duckdb_v2_result_get_schema result)) (destroy c_duckdb_v2_schema_destroy) \schema -> do
                 (logical, _) <- withTextOutput \field fieldLength -> output (c_duckdb_v2_schema_get_field schema 0 field fieldLength)
                 count <- output (c_duckdb_v2_logical_type_get_param_count logical)
-                when (count == 0) $ throwInvalidArgument (Text.pack "the type query did not preserve the GEOMETRY CRS")
+                when (count == 0) $
+                  throwInvalidArgument (Text.pack "the type query did not preserve the " <> logicalTypeIdName ident <> Text.pack " CRS")
                 output (c_duckdb_v2_logical_type_copy logical)
   where
+    fromWKB = if ident == LogicalTypeIdGeography then "ST_GeogFromWKB" else "ST_GeomFromWKB"
     -- Little-endian WKB for GEOMETRYCOLLECTION EMPTY. The hex literal has type BLOB.
-    sql = Text.pack "SELECT system.main.ST_SetCRS(system.main.ST_GeomFromWKB(X'010700000000000000'), ?)"
+    sql = Text.pack ("SELECT system.main.ST_SetCRS(system.main." <> fromWKB <> "(X'010700000000000000'), ?)")

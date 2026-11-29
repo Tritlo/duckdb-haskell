@@ -1349,6 +1349,7 @@ duckDBTypeNames =
   , ("TEXT", LogicalTypeIdVarchar)
   , ("BLOB", LogicalTypeIdBlob)
   , ("GEOMETRY", LogicalTypeIdGeometry)
+  , ("GEOGRAPHY", LogicalTypeIdGeography)
   , ("VARIANT", LogicalTypeIdVariant)
   , ("UUID", LogicalTypeIdUUID)
   , ("BIT", LogicalTypeIdBit)

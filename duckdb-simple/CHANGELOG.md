@@ -43,6 +43,15 @@ for the upgrade instructions.
   `tableMetricsCallback` reports the operator metrics of the scan.
 - `logicalTypeSQL` gives a collated VARCHAR as DuckDB 2.1 does, for example
   `VARCHAR('nocase')`, and quotes the four new keywords of DuckDB 2.1.
+- Read and bind the GEOGRAPHY type of DuckDB 2.1. `RawGeography` in
+  `Database.DuckDB.Simple.Geometry` holds the WKB bytes and the CRS, and
+  `fromRawGeography` and `toRawGeography` convert it to and from `G.Geometry`.
+  The new constructors are `FieldGeography`, `LogicalTypeGeography`, and
+  `LogicalTypeIdGeography`. GEOGRAPHY follows the rules of GEOMETRY for CRS
+  labels, composite values, and VARIANT payloads. A GEOGRAPHY column does not
+  read as `RawGeometry` or `G.Geometry`, and a GEOMETRY column does not read as
+  `RawGeography`. An exhaustive match on `FieldValue`, `LogicalTypeRep`, or
+  `LogicalTypeId` needs the new cases.
 
 ## 1.0.1.0
 

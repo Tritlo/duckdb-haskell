@@ -107,8 +107,9 @@ during parsing, including dynamic PIVOT. Prepared dynamic PIVOT supports
 repeated execution with a changing schema. It does not support parameters or a
 cacheable plan. Read its schema after execution starts. VARIANT decoding uses
 `duckdb_v2_value_variant_to_value` and runs no SQL. An unknown custom
-GEOMETRY CRS label uses a helper SQL query when a parameter needs its type.
-GEOMETRY results use a native cast to BLOB. Native GEOMETRY collections require
+GEOMETRY or GEOGRAPHY CRS label uses a helper SQL query when a parameter needs
+its type. GEOMETRY and GEOGRAPHY results use a native cast to BLOB. Native
+GEOMETRY collections require
 the same Z/M dimensions on every member, including empty members. The standalone WKB codec
 retains mixed layouts.
 
@@ -389,7 +390,7 @@ Each row gives a Haskell type and these facts:
 | `Float` | FLOAT | | as `Double` (4) | argument, result |
 | `DecimalValue` | DECIMAL of the value | none (14) | DECIMAL | none |
 | `Text`, `String` | VARCHAR | | VARCHAR, TINYINT to BIGINT, BOOLEAN, ENUM (5) | argument, result |
-| `ByteString` | BLOB | | BLOB, BIT, GEOMETRY (5) | argument, result |
+| `ByteString` | BLOB | | BLOB, BIT, GEOMETRY, GEOGRAPHY (5) | argument, result |
 | `BitString` | BIT | | BIT | argument, result |
 | `UUID` | UUID | | UUID, VARCHAR (5) | argument, result |
 | `Day`, `Unbounded Day` | DATE (7) | | DATE, each timestamp type (6) | argument, result |
@@ -408,6 +409,7 @@ Each row gives a Haskell type and these facts:
 | `Maybe a` | as `a`, or NULL | as `a` | NULL, or as `a` | as `a` |
 | `G.Geometry` | GEOMETRY without a CRS | | GEOMETRY | argument, result |
 | `RawGeometry` | GEOMETRY with its CRS | none (14) | GEOMETRY | none |
+| `RawGeography` | GEOGRAPHY with its CRS | none (14) | GEOGRAPHY | none |
 | `Variant` | VARIANT | | VARIANT, and the values that a VARIANT can hold (13) | argument, result |
 | `FieldValue` | the type of its constructor (11) | none | each type | none |
 | `Null` | `"NULL"` (12) | | NULL | argument, result (12) |
@@ -441,13 +443,13 @@ Notes:
    DECIMAL with the value of `c::DOUBLE`. Thus `Text` reads a BOOLEAN as `true`
    or `false`, and `Text` and `String` read an ENUM as its label, the text of
    `c::VARCHAR`; a `FieldEnum` holds the index and the label. `ByteString` reads
-   a BIT or a GEOMETRY as the bytes of `c::BLOB`. `UUID` reads a VARCHAR in the
-   form `a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11`, and another form that the cast
-   reads, for example with braces, raises an error. A read that needs the
-   TimeZone setting of the session, or another text than the cast gives, raises
-   the error of an incompatible column. For each such read, write the SQL in the
-   parentheses in place of the column `c` (note 3 gives the SQL for an ENUM read
-   as an integer type):
+   a BIT, a GEOMETRY, or a GEOGRAPHY as the bytes of `c::BLOB`. `UUID` reads a
+   VARCHAR in the form `a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11`, and another form
+   that the cast reads, for example with braces, raises an error. A read that
+   needs the TimeZone setting of the session, or another text than the cast
+   gives, raises the error of an incompatible column. For each such read, write
+   the SQL in the parentheses in place of the column `c` (note 3 gives the SQL
+   for an ENUM read as an integer type):
    - `Text` from FLOAT or DOUBLE (`c::VARCHAR`).
    - `ByteString` from VARCHAR (`encode(c)`).
    - `LocalTime` from TIMESTAMPTZ or TIMESTAMPTZ_NS (`c AT TIME ZONE 'UTC'`).
@@ -551,24 +553,26 @@ Notes:
     another value is a Binder Error. A record cannot have a `Null` field.
 13. A `Variant` reads a value that a VARIANT can hold: a VARIANT column, or a
     column of another type with the same shape. That is a value of each scalar
-    type other than ENUM, for example an INTEGER or a GEOMETRY with no CRS, a
-    LIST of such values, and a STRUCT in the form of a VARIANT object: each
-    field of the type VARIANT, the keys in ascending order. At each depth, it
-    refuses an ENUM, an ARRAY, a MAP, a TUPLE, a UNION, another STRUCT, and a
-    GEOMETRY with a CRS, with the error of an incompatible column, because the
-    cast of DuckDB to VARIANT changes these values. Write `c::VARIANT` in SQL to
+    type other than ENUM, for example an INTEGER or a GEOMETRY or GEOGRAPHY
+    with no CRS, a LIST of such values, and a STRUCT in the form of a VARIANT
+    object: each field of the type VARIANT, the keys in ascending order. At each
+    depth, it refuses an ENUM, an ARRAY, a MAP, a TUPLE, a UNION, another
+    STRUCT, and a GEOMETRY or GEOGRAPHY with a CRS, with the error of an
+    incompatible column, because the cast of DuckDB to VARIANT changes these
+    values. Write `c::VARIANT` in SQL to
     read such a column. It also refuses a type that is or contains JSON, at
     each depth, because DuckDB casts JSON to VARIANT by parsing the text: the
     error says `DuckDB casts JSON to VARIANT by parsing the text; write
     c::VARIANT`, and `c::VARIANT` gives the parsed value.
-14. `DecimalValue` and `RawGeometry` have no `DuckDBColumnType` and no
-    `ToDuckValue` instance, so a `SizedArray`, a list, or a typed row of either
-    does not compile: GHC reports
+14. `DecimalValue`, `RawGeometry`, and `RawGeography` have no
+    `DuckDBColumnType` and no `ToDuckValue` instance, so a `SizedArray`, a
+    list, or a typed row of one does not compile: GHC reports
     `No instance for 'DuckDBColumnType DecimalValue'` (or `RawGeometry`), or the
     same for `ToDuckValue` in a typed row. One column type cannot give the width
     and scale of each `DecimalValue`. A declared GEOMETRY type has no CRS, so it
     would remove the CRS of each `RawGeometry`. A composite parameter holds a
-    `RawGeometry` as a `FieldGeometry`.
+    `RawGeometry` as a `FieldGeometry`. The same rules apply to `RawGeography`
+    and `FieldGeography`.
 
 A value of a VARIANT column reads as its stored value, so the row of the stored
 type applies. A value in a LIST, ARRAY, MAP, STRUCT, or UNION reads with the
@@ -642,9 +646,9 @@ not in the dictionary of a declared ENUM type. Each other input check gives the
 type `ErrorInputInvalid`. This includes a value of the wrong shape or type, also
 where DuckDB gives another type for the same input, for example a UNION tag that
 is not a member, a leaf built from another type, a STRUCT field that does not
-match its type, or a blank GEOMETRY CRS label. Examples are a VARIANT object with two equal
-keys, a registration with an argument type that the library cannot read, and a
-DECIMAL width above 38.
+match its type, or a blank GEOMETRY or GEOGRAPHY CRS label. Examples are a
+VARIANT object with two equal keys, a registration with an argument type that
+the library cannot read, and a DECIMAL width above 38.
 
 A statement in a callback that waits for a connection lock longer than
 `connectionCallbackLockWait` raises an `SQLError` of the type
@@ -1060,11 +1064,11 @@ A `FieldValue` binds as a parameter, so a row that a query reads as
 `[FieldValue]` binds back as a row. A scalar constructor binds as the DuckDB
 type of the constructor, with the parameter instance of its payload.
 `FieldStruct`, `FieldTuple`, and `FieldUnion` bind with their own types, and
-`FieldGeometry` binds with its CRS. `FieldList`, `FieldArray`, and `FieldMap`
-take the element type that their elements give, with the rule of a SQL list
-literal (see [Arrays and Lists](#arrays-and-lists)). They read the parameter
-type, so that a list read from a `TIME_NS[]` column binds back with its
-nanoseconds.
+`FieldGeometry` and `FieldGeography` bind with their CRS. `FieldList`,
+`FieldArray`, and `FieldMap` take the element type that their elements give,
+with the rule of a SQL list literal (see [Arrays and Lists](#arrays-and-lists)).
+They read the parameter type, so that a list read from a `TIME_NS[]` column
+binds back with its nanoseconds.
 
 TIME aliases keep their alias and exact microsecond value when they bind
 inside a composite. The library uses public vector storage because the
@@ -1290,13 +1294,13 @@ microsecond elements (see [Infinite dates and
 timestamps](#infinite-dates-and-timestamps)). A value outside the range of
 DuckDB raises an `SQLError` of the type `ErrorTypeConversion`. Lists, arrays,
 and STRUCT fields bind as VARIANT values. A VARIANT does not keep a UNION, a
-MAP, an ENUM, or the CRS of a GEOMETRY, so these payloads raise an error at any
-depth: a VARIANT keeps only the member value of a UNION, stores a MAP as a list
-of key and value objects, and stores an ENUM as its text. Object parameters
-reject duplicate keys and keys that contain NUL. An object with only an empty
-key also raises an error because DuckDB treats its STRUCT type as a tuple.
-DuckDB 2.0 permits an empty key with other named keys. You can also bind a plain
-value and cast it in SQL, as in `?::VARIANT`.
+MAP, an ENUM, or the CRS of a GEOMETRY or a GEOGRAPHY, so these payloads raise
+an error at any depth: a VARIANT keeps only the member value of a UNION, stores
+a MAP as a list of key and value objects, and stores an ENUM as its text.
+Object parameters reject duplicate keys and keys that contain NUL. An object
+with only an empty key also raises an error because DuckDB treats its STRUCT
+type as a tuple. DuckDB 2.0 permits an empty key with other named keys. You can
+also bind a plain value and cast it in SQL, as in `?::VARIANT`.
 
 A `Variant` result reads only a value that a VARIANT can hold: note 13 of
 [Types](#types) gives the shapes, and the refusal of a JSON type.
@@ -1421,6 +1425,40 @@ parameter before you combine it with other values.
 
 See [geometry-simple](https://github.com/Tritlo/geometry-simple) for the seven
 supported families, construction checks, and codec normalization rules.
+
+### GEOGRAPHY
+
+DuckDB 2.1 adds the GEOGRAPHY type. It stores WKB, as GEOMETRY does, and it has
+an optional CRS. The X coordinate of a GEOGRAPHY is the longitude and the Y
+coordinate is the latitude, in degrees on a sphere. DuckDB requires the
+longitude in [-180, 180] and the latitude in [-90, 90]. A SQL cast of a value
+outside these ranges raises `SQLError` of the type `ErrorTypeConversion`. A
+parameter with such a value raises `SQLError` of the type `ErrorInputInvalid`.
+
+Use `RawGeography` from `Database.DuckDB.Simple.Geometry` to read and bind a
+GEOGRAPHY value. It has the fields `rawGeographyWKB` and `rawGeographyCRS`, and
+it follows the rules of `RawGeometry` in the section above: the CRS casts of a
+parameter, `Maybe RawGeography` for SQL NULL, the CRS labels, and the bind-time
+CRS query, which uses `system.main.ST_GeogFromWKB`. In a composite value, a
+GEOGRAPHY result is a `FieldGeography`. DuckDB removes the CRS when it casts a
+GEOGRAPHY to VARIANT, so a `Variant` parameter binds a `FieldGeography` only
+without a CRS. `ByteString` reads the WKB bytes of a GEOGRAPHY.
+
+```haskell
+import Database.DuckDB.Simple.Geometry
+
+[Only raw] <- query_ conn "SELECT 'POINT (-21.9 64.1)'::GEOGRAPHY('OGC:CRS84')" :: IO [Only RawGeography]
+rows <- query conn "SELECT ?" (Only raw) :: IO [Only RawGeography]
+```
+
+`fromRawGeography` decodes the shape to a `G.Geometry`, and `toRawGeography`
+encodes a shape with no CRS. `toRawGeography` does not check the coordinate
+ranges. `G.Geometry` reads and binds only GEOMETRY.
+
+A GEOGRAPHY column does not read as `RawGeometry` or `G.Geometry`, and a
+GEOMETRY column does not read as `RawGeography`. These reads raise the error of
+an incompatible column. Write `c::GEOMETRY` or `c::GEOGRAPHY` in SQL to convert
+the value. The cast to a type without a CRS removes the CRS.
 
 ### Feature coverage
 

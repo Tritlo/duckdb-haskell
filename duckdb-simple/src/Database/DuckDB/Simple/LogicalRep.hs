@@ -45,6 +45,7 @@ data LogicalTypeRep
   | LogicalTypeDecimal !Word8 !Word8
   | LogicalTypeCollatedVarchar !Text
   | LogicalTypeGeometry !(Maybe Text)
+  | LogicalTypeGeography !(Maybe Text)
   | LogicalTypeList LogicalTypeRep
   | LogicalTypeArray LogicalTypeRep !Word64
   | LogicalTypeMap LogicalTypeRep LogicalTypeRep
@@ -149,10 +150,10 @@ mapEntryTypes parent = case aliasBase parent of
 ~~~~~~~~~~~~~~~~~~~~
 logicalTypeSQL gives the text of a type that duckdb_v2_logical_type_to_text of
 DuckDB gives, for example DECIMAL(18,3), BIGINT[], INTEGER[3],
-MAP(VARCHAR, BIGINT), ENUM('sad', 'happy'), and GEOMETRY('OGC:CRS84'). An
-alias gives its name, for example JSON. The function is pure, so an error of a
-FromField instance can name the type with no native handle, and the text costs
-nothing until an error renders.
+MAP(VARCHAR, BIGINT), ENUM('sad', 'happy'), GEOMETRY('OGC:CRS84'), and
+GEOGRAPHY('OGC:CRS84'). An alias gives its name, for example JSON. The function
+is pure, so an error of a FromField instance can name the type with no native
+handle, and the text costs nothing until an error renders.
 
 These rules follow LogicalType::ToString of DuckDB:
 
@@ -184,6 +185,8 @@ logicalTypeSQL = \case
   LogicalTypeCollatedVarchar collation -> "VARCHAR(" <> quoted '\'' collation <> ")"
   LogicalTypeGeometry Nothing -> "GEOMETRY"
   LogicalTypeGeometry (Just crs) -> "GEOMETRY(" <> quoted '\'' crs <> ")"
+  LogicalTypeGeography Nothing -> "GEOGRAPHY"
+  LogicalTypeGeography (Just crs) -> "GEOGRAPHY(" <> quoted '\'' crs <> ")"
   LogicalTypeList element -> logicalTypeSQL element <> "[]"
   LogicalTypeArray element size -> logicalTypeSQL element <> "[" <> number size <> "]"
   LogicalTypeMap key value -> "MAP(" <> logicalTypeSQL key <> ", " <> logicalTypeSQL value <> ")"

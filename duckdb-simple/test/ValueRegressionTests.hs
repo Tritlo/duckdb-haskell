@@ -2025,6 +2025,8 @@ valueRegressionTests =
             , "TUPLE(INTEGER, VARCHAR)"
             , "GEOMETRY"
             , "GEOMETRY('OGC:CRS84')"
+            , "GEOGRAPHY"
+            , "GEOGRAPHY('OGC:CRS84')"
             , "VARCHAR COLLATE nocase"
             , "VARIANT"
             , "JSON"

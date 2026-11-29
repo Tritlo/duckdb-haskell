@@ -550,8 +550,9 @@ Thus a value of a user cannot change the statement. These are the statements:
   column from constants. The catalog name, the schema name, and the entry name
   are parameters.
 
-- queryGeometryType in "Database.DuckDB.Simple.V2.LogicalRep": a constant
-  SELECT with a fixed WKB literal and one parameter for the CRS name.
+- queryCRSType in "Database.DuckDB.Simple.V2.LogicalRep": a constant
+  SELECT with a fixed WKB literal and one parameter for the CRS name. A
+  GEOMETRY and a GEOGRAPHY type use different constant texts.
 
 - deleteFunction in "Database.DuckDB.Simple.Function": DROP FUNCTION IF EXISTS.
   This statement is the exception. DROP FUNCTION takes no parameter for the
@@ -810,6 +811,7 @@ data LogicalTypeId
   | LogicalTypeIdHugeInt
   | LogicalTypeIdUUID
   | LogicalTypeIdGeometry
+  | LogicalTypeIdGeography
   | LogicalTypeIdStruct
   | LogicalTypeIdList
   | LogicalTypeIdMap
@@ -859,6 +861,7 @@ logicalTypeIdToNative = \case
   LogicalTypeIdHugeInt -> DuckDBV2LogicalTypeIdHugeInt
   LogicalTypeIdUUID -> DuckDBV2LogicalTypeIdUUID
   LogicalTypeIdGeometry -> DuckDBV2LogicalTypeIdGeometry
+  LogicalTypeIdGeography -> DuckDBV2LogicalTypeIdGeography
   LogicalTypeIdStruct -> DuckDBV2LogicalTypeIdStruct
   LogicalTypeIdList -> DuckDBV2LogicalTypeIdList
   LogicalTypeIdMap -> DuckDBV2LogicalTypeIdMap
@@ -907,6 +910,7 @@ logicalTypeIdFromNative = \case
   DuckDBV2LogicalTypeIdHugeInt -> pure LogicalTypeIdHugeInt
   DuckDBV2LogicalTypeIdUUID -> pure LogicalTypeIdUUID
   DuckDBV2LogicalTypeIdGeometry -> pure LogicalTypeIdGeometry
+  DuckDBV2LogicalTypeIdGeography -> pure LogicalTypeIdGeography
   DuckDBV2LogicalTypeIdStruct -> pure LogicalTypeIdStruct
   DuckDBV2LogicalTypeIdList -> pure LogicalTypeIdList
   DuckDBV2LogicalTypeIdMap -> pure LogicalTypeIdMap
@@ -958,6 +962,7 @@ logicalTypeIdName = \case
   LogicalTypeIdHugeInt -> "HUGEINT"
   LogicalTypeIdUUID -> "UUID"
   LogicalTypeIdGeometry -> "GEOMETRY"
+  LogicalTypeIdGeography -> "GEOGRAPHY"
   LogicalTypeIdStruct -> "STRUCT"
   LogicalTypeIdList -> "LIST"
   LogicalTypeIdMap -> "MAP"

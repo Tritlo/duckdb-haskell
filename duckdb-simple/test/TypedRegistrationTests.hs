@@ -2033,6 +2033,10 @@ testCollation = withConnection ":memory:" \conn -> do
   query_ conn "SELECT 'ABC' COLLATE haskell_ci = 'abc', 'B' COLLATE haskell_ci < 'a'" >>= (@?= [(True, False)])
   query_ conn "SELECT s FROM (VALUES ('b'), ('A'), ('c')) t(s) ORDER BY s COLLATE haskell_ci" >>= (@?= map Only ["A", "b", "c" :: Text])
   query_ conn "SELECT 'ABC' COLLATE nfc.haskell_ci_combinable = 'abc'" >>= (@?= [Only True])
+  -- A NULL text compares as NULL and sorts last, as without a collation.
+  query_ conn "SELECT NULL::VARCHAR COLLATE haskell_ci = 'a'" >>= (@?= [Only (Nothing :: Maybe Bool)])
+  query_ conn "SELECT s FROM (VALUES ('b'), (NULL), ('A')) t(s) ORDER BY s COLLATE haskell_ci"
+    >>= (@?= map Only [Just "A", Just "b", Nothing :: Maybe Text])
   assertSqlError "" (query_ conn "SELECT 'ABC' COLLATE nfc.haskell_ci = 'abc'" :: IO [Only Bool])
 
 -- | A table in-out function converts each input row and writes its result

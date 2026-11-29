@@ -1594,6 +1594,7 @@ valueRegressionTests =
           >>= (@?= [(FieldDecimal wide, FieldDecimal negative)])
         query conn "SELECT typeof(?), ?::VARCHAR, ?::VARCHAR" (FieldDecimal wide, FieldDecimal wide, FieldDecimal negative)
           >>= (@?= [("DECIMAL(50,2)" :: Text, "123456789012345678901234567890123456789012.34" :: Text, "-0.500000000000000000000000000000" :: Text)])
+        query_ conn "SELECT 1.5::DECIMAL(50,2), (-0.5)::DECIMAL(60,30)" >>= (@?= [(1.5 :: Double, -0.5 :: Double)])
         query_ conn "SELECT 1.5::DECIMAL(50,2)::VARIANT, [1.5::DECIMAL(40,1)]"
           >>= (@?= [(Variant (FieldDecimal (DecimalValue 50 2 150)), FieldList [FieldDecimal (DecimalValue 40 1 15)])])
     , testCase "DECIMAL and ENUM columns decode at each storage width" $ withConnection ":memory:" \conn -> do

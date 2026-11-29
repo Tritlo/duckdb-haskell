@@ -125,7 +125,8 @@ createFunctionWithState conn = createFunctionWithStateOn (ConnectionTarget conn)
 
 -- | Register a collation. @COLLATE name@ then compares and sorts text by the
 -- result of the function: two texts are equal when the function gives the same
--- result for them. The third argument tells whether the collation is
+-- result for them. The function does not run for NULL, which stays NULL. The
+-- third argument tells whether the collation is
 -- combinable: a combinable collation can follow another collation, as in
 -- @COLLATE nfc.name@. A collation is a scalar function in the schema
 -- @collations@ of the system catalog, so a query can also call it as

@@ -270,14 +270,15 @@ createFunctionOn target name fn =
 -- is a scalar function from VARCHAR to VARCHAR in the schema @collations@ of
 -- the system catalog. DuckDB compares and sorts the results of the function in
 -- place of the text. A combinable collation can follow another collation, as in
--- @COLLATE nfc.name@.
+-- @COLLATE nfc.name@. A NULL text gives NULL, so it compares and sorts as
+-- without the collation.
 createCollationOn :: RegistrationTarget -> Text -> Bool -> (Text -> Text) -> IO ()
 createCollationOn target name combinable collate =
-  registerScalarFunction target name (Proxy @(Text -> Text)) \readArgument allocate function ->
+  registerScalarFunction target name (Proxy @(Maybe Text -> Maybe Text)) \readArgument allocate function ->
     [ install
         allocate
         DuckDBV2ScalarFunctionExecCallbackFn
-        (DuckDBV2ScalarFunctionExecCallbackFn_Aux (scalarFunctionHandler readArgument collate))
+        (DuckDBV2ScalarFunctionExecCallbackFn_Aux (scalarFunctionHandler readArgument (fmap collate :: Maybe Text -> Maybe Text)))
         (c_duckdb_v2_scalar_function_set_exec_callback function)
     , pure (withText "collations" \schema schemaLength -> checked (c_duckdb_v2_scalar_function_set_schema function schema schemaLength))
     , pure $ when combinable $ withRegistrationFactory target \factory ->

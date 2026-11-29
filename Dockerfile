@@ -55,10 +55,10 @@ WORKDIR /tmp
 COPY dev/fetch-duckdb.sh /native/dev/
 COPY duckdb-ffi/native.sha256 /native/duckdb-ffi/
 COPY duckdb-ffi/cbits/duckdb*.h duckdb-ffi/cbits/duckdb-LICENSE /native/duckdb-ffi/cbits/
-RUN bash /native/dev/fetch-duckdb.sh /tmp/duckdb-2.0 && \
-    cp /tmp/duckdb-2.0/native/libduckdb.so /usr/lib/ && \
-    cp /tmp/duckdb-2.0/native/duckdb*.h /usr/include/ && \
-    install -Dm644 /tmp/duckdb-2.0/native/duckdb-LICENSE /usr/share/licenses/duckdb/LICENSE && \
+RUN bash /native/dev/fetch-duckdb.sh /tmp/duckdb-2.1 && \
+    cp /tmp/duckdb-2.1/native/libduckdb.so /usr/lib/ && \
+    cp /tmp/duckdb-2.1/native/duckdb*.h /usr/include/ && \
+    install -Dm644 /tmp/duckdb-2.1/native/duckdb-LICENSE /usr/share/licenses/duckdb/LICENSE && \
     ldconfig
 
 # Switch to the new user
@@ -110,7 +110,7 @@ RUN (cd duckdb-ffi && sha256sum --check generated.sha256) && \
 
 
 # Test the packages
-RUN DUCKDB_TEST_VERSION=2.0.1 cabal test all --project-file=cabal.project --project-dir=/app --test-show-details=streaming
+RUN DUCKDB_TEST_VERSION=2.1.0 cabal test all --project-file=cabal.project --project-dir=/app --test-show-details=streaming
 
 # Generate Haddocks for all packages
 RUN cabal haddock all --project-file=cabal.project --project-dir=/app --haddock-for-hackage --enable-documentation

@@ -27,14 +27,11 @@ import Database.DuckDB.Simple.Internal
 import Database.DuckDB.Simple.Materialize (
   FallbackReaders (..),
   ReadFactory (..),
-  prepareGeometryReader,
+  fallbackReaders,
   prepareVectorReaderWith,
  )
 import Database.DuckDB.Simple.Ok (Ok (..))
 import Database.DuckDB.Simple.TypeScope (TypeScope, closeTypeScope, newTypeScope, scopedTypeRep)
-import Database.DuckDB.Simple.V2.LogicalRep (logicalTypeToRep)
-import Foreign.Marshal.Alloc (alloca)
-import Foreign.Storable (peek)
 
 -- | Fold rows from a statement owned by the enclosing @withStatement@.
 foldStatementWith :: ResultMode -> RowParser row -> Statement -> a -> (a -> row -> IO a) -> IO a
@@ -186,11 +183,10 @@ fetchChunk ref conn queryText stream = withQueryError queryText $ mask \restore 
 prepareChunkReaders :: Connection -> DuckDBV2DataChunkHandle -> [StatementStreamColumn] -> IO [Int -> IO FieldValue]
 prepareChunkReaders conn chunk columns = do
   casts <- instanceCastFactory (connectionInstance conn)
-  -- See Note [VARIANT decoding] in "Database.DuckDB.Simple.VariantCodec" and
+  -- See Note [VARIANT decoding] and
   -- Note [User casts and the casts of the library] in
   -- "Database.DuckDB.Simple.Materialize".
-  let readType = logicalTypeToRep casts
-      readers = FallbackReaders readType (readConnectionVariant conn) (prepareGeometryReader (InstanceFactory casts))
+  let readers = fallbackReaders (InstanceFactory casts)
   forM columns \StatementStreamColumn{statementStreamColumnIndex, statementStreamColumnTree, statementStreamColumnLabels} -> do
     vector <- output (c_duckdb_v2_data_chunk_get_vector chunk (fromIntegral statementStreamColumnIndex))
     let tree =
@@ -198,7 +194,7 @@ prepareChunkReaders conn chunk columns = do
             Just rep -> pure rep
             Nothing -> do
               -- See Note [Type aliases] in "Database.DuckDB.Simple.LogicalRep".
-              rep <- withVectorType vector readType
+              rep <- withVectorType vector (typeReader readers)
               writeIORef statementStreamColumnTree (Just rep)
               pure rep
     prepareVectorReaderWith readers tree (Just statementStreamColumnLabels) vector
@@ -267,9 +263,8 @@ collectResultColumns :: TypeScope -> IO DuckDBV2FactoryHandle -> DuckDBV2ResultH
 collectResultColumns types acquireFactory result =
   bracket (output (c_duckdb_v2_result_get_schema result)) (destroy c_duckdb_v2_schema_destroy) \schema -> do
     count <- fromIntegral <$> output (c_duckdb_v2_schema_get_count schema)
-    forM [0 .. count - 1] \idx -> alloca \name -> do
-      borrowed <- output (c_duckdb_v2_schema_get_field schema (fromIntegral idx) name)
-      columnName <- peek name >>= readIdentifier
+    forM [0 .. count - 1] \idx -> do
+      (borrowed, columnName) <- withTextOutput \name nameLength -> output (c_duckdb_v2_schema_get_field schema (fromIntegral idx) name nameLength)
       -- The result scope owns the copied type. The schema closes after this loop.
       columnType <- scopedTypeRep types acquireFactory (output (c_duckdb_v2_logical_type_copy borrowed))
       StatementStreamColumn idx columnName columnType <$> newIORef Nothing <*> newIORef IntMap.empty

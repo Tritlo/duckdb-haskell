@@ -104,7 +104,7 @@ import System.Mem (getAllocationCounter, performMajorGC)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, defaultMain, testGroup)
 import Test.Tasty.HUnit
-import TestUtils (NativeTimestamp (..), assertInputError, assertRangeError, sized)
+import TestUtils (NativeTimestamp (..), assertInputError, assertRangeError, assertSqlErrorType, sized)
 
 -- | The type requested by a field parser.
 data FieldTypeOf = FieldTypeOf LogicalTypeRep
@@ -362,7 +362,7 @@ valueRegressionTests =
           , ("DECIMAL(18,3)", "123456789012345.678", Nothing)
           , ("DECIMAL(38,10)", "1234567890123456789012345678.0123456789", Nothing)
           , ("VARCHAR", "'text'", Nothing)
-          , ("VARCHAR COLLATE NOCASE", "'Text'", Nothing)
+          , ("VARCHAR COLLATE NOCASE", "'Text'", Just "VARCHAR")
           , ("JSON", "'{\"a\": 1}'", Just "VARCHAR")
           , ("BLOB", "'\\x00\\xFF'::BLOB", Nothing)
           , ("UUID", "'00112233-4455-6677-8899-aabbccddeeff'", Nothing)
@@ -1296,10 +1296,12 @@ valueRegressionTests =
           , DecimalValue 38 38 1
           , DecimalValue 2 1 (-15)
           , DecimalValue 1 0 7
+          , -- DuckDB 2.1 accepts a DECIMAL wider than 38 digits.
+            DecimalValue 39 0 1
           ]
         -- The encoder raises an error for a value that it cannot encode.
         assertRangeError (query conn "SELECT ?" (Only (DecimalValue 2 1 100)) :: IO [Only DecimalValue])
-        forM_ [DecimalValue 39 0 1, DecimalValue 2 3 1, DecimalValue 0 0 0] \decimal ->
+        forM_ [DecimalValue 2 3 1, DecimalValue 0 0 0] \decimal ->
           assertInputError (query conn "SELECT ?" (Only decimal) :: IO [Only DecimalValue])
         (query conn "SELECT ?" (Only (Nothing :: Maybe DecimalValue)) :: IO [Only (Maybe DecimalValue)]) >>= (@?= [Only Nothing])
     , testCase "a Map binds as a MAP parameter in each SQL form" $ withConnection ":memory:" \conn -> do
@@ -1584,6 +1586,17 @@ valueRegressionTests =
             struct = singleField (LogicalTypeDecimal 38 9) (FieldDecimal decimal)
         [Only result] <- query conn "SELECT ?" (Only struct) :: IO [Only (StructValue FieldValue)]
         structValueFields result @?= structValueFields struct
+    , testCase "a DECIMAL wider than 38 digits reads and binds exactly" $ withConnection ":memory:" \conn -> do
+        -- DuckDB 2.1 stores a DECIMAL wider than 38 digits as a BIGNUM.
+        let wide = DecimalValue 50 2 12345678901234567890123456789012345678901234
+            negative = DecimalValue 60 30 (-500000000000000000000000000000)
+        query_ conn "SELECT 123456789012345678901234567890123456789012.34::DECIMAL(50,2), (-0.5)::DECIMAL(60,30)"
+          >>= (@?= [(FieldDecimal wide, FieldDecimal negative)])
+        query conn "SELECT typeof(?), ?::VARCHAR, ?::VARCHAR" (FieldDecimal wide, FieldDecimal wide, FieldDecimal negative)
+          >>= (@?= [("DECIMAL(50,2)" :: Text, "123456789012345678901234567890123456789012.34" :: Text, "-0.500000000000000000000000000000" :: Text)])
+        query_ conn "SELECT 1.5::DECIMAL(50,2), (-0.5)::DECIMAL(60,30)" >>= (@?= [(1.5 :: Double, -0.5 :: Double)])
+        query_ conn "SELECT 1.5::DECIMAL(50,2)::VARIANT, [1.5::DECIMAL(40,1)]"
+          >>= (@?= [(Variant (FieldDecimal (DecimalValue 50 2 150)), FieldList [FieldDecimal (DecimalValue 40 1 15)])])
     , testCase "DECIMAL and ENUM columns decode at each storage width" $ withConnection ":memory:" \conn -> do
         -- Each column has a NULL between values, so one reader serves valid and invalid rows.
         forM_ [(4, 1), (9, 3), (18, 3), (38, 9)] \(width, scale) -> do
@@ -1818,7 +1831,8 @@ valueRegressionTests =
     , testCase "invalid DECIMAL width scale and magnitude are rejected" $ withConnection ":memory:" \conn ->
         forM_
           [ (DecimalValue 0 0 0, assertInputError)
-          , (DecimalValue 39 0 0, assertInputError)
+          , -- The largest width of DuckDB 2.1 is the setting max_decimal_width.
+            (DecimalValue 1000002 0 0, assertSqlErrorType ErrorQueryBinder)
           , (DecimalValue 2 3 1, assertInputError)
           , (DecimalValue 2 0 100, assertRangeError)
           , (DecimalValue 2 0 (-100), assertRangeError)
@@ -1970,8 +1984,11 @@ valueRegressionTests =
             bracket (logicalTypeFromRep factory logical) destroyLogicalType \handle -> do
               logicalTypeToRep factory handle >>= (@?= logical)
               -- The type is the type that DuckDB gives for the type text.
-              bracket (R.withText text (R.output . c_duckdb_v2_factory_create_type_from_text factory)) destroyLogicalType \parsed ->
-                R.output (c_duckdb_v2_logical_type_is_equal handle parsed) >>= (@?= 1)
+              bracket
+                (R.withText text (\chars count -> R.output (c_duckdb_v2_factory_create_type_from_text factory chars count)))
+                destroyLogicalType
+                \parsed ->
+                  R.output (c_duckdb_v2_logical_type_is_equal handle parsed) >>= (@?= 1)
     , testCase "aliases equal to their type id names retain native type identity" $ withConnection ":memory:" \conn ->
         withConnectionHandle conn \native -> withConnectionFactory native \factory -> do
           let integer = LogicalTypeScalar LogicalTypeIdInteger
@@ -2022,6 +2039,8 @@ valueRegressionTests =
             , "TUPLE(INTEGER, VARCHAR)"
             , "GEOMETRY"
             , "GEOMETRY('OGC:CRS84')"
+            , "GEOGRAPHY"
+            , "GEOGRAPHY('OGC:CRS84')"
             , "VARCHAR COLLATE nocase"
             , "VARIANT"
             , "JSON"
@@ -2031,10 +2050,13 @@ valueRegressionTests =
             , keywordStruct
             ]
             \text ->
-              bracket (R.withText text (R.output . c_duckdb_v2_factory_create_type_from_text factory)) destroyLogicalType \logical -> do
-                expected <- nativeTypeText logical
-                rep <- logicalTypeToRep factory logical
-                assertEqual (Text.unpack (Text.take 80 text)) expected (logicalTypeSQL rep)
+              bracket
+                (R.withText text (\chars count -> R.output (c_duckdb_v2_factory_create_type_from_text factory chars count)))
+                destroyLogicalType
+                \logical -> do
+                  expected <- nativeTypeText logical
+                  rep <- logicalTypeToRep factory logical
+                  assertEqual (Text.unpack (Text.take 80 text)) expected (logicalTypeSQL rep)
         -- A read error names the column type. Under VARIANT it names the type of
         -- the stored value, in the same text.
         assertIncompatible conn "1.5::DECIMAL(18,3)" () "DECIMAL(18,3)" (Proxy @Text) "Text"
@@ -2250,40 +2272,33 @@ valueRegressionTests =
     , testCase "TIMETZ offsets with seconds read without rounding" $ withConnection ":memory:" \conn ->
         (query_ conn "SELECT '12:00:00+01:23:45'::TIMETZ" :: IO [Only TimeWithZone]) >>= (@?= [Only (TimeWithZone (TimeOfDay 12 0 0) 5025)])
     , testCase "a failure of the reader of a chunk gives the error of DuckDB and releases each chunk" $ withConnection ":memory:" \conn -> do
-        -- The VARIANT reader runs its metadata query on a helper connection, and
-        -- that query needs an expression depth of 11. A GLOBAL depth of 10 thus
-        -- fails the reader at the bind of that query, and the SESSION depth of
-        -- the caller lets the query of the case run.
-        _ <- execute_ conn "SET GLOBAL max_expression_depth = 10"
-        _ <- execute_ conn "SET SESSION max_expression_depth = 1000"
-        let rows = "SELECT 42::BIGINT::VARIANT FROM range(10000)"
-        try (query_ conn rows :: IO [Only FieldValue]) >>= \case
+        -- DuckDB 2.1 converts a VARIANT of at most 127 nested levels below its
+        -- root, so the VARIANT reader fails for a deeper value. See
+        -- Note [VARIANT decoding] in "Database.DuckDB.Simple.Materialize".
+        let rows depth =
+              Query
+                ( "SELECT (repeat('[', "
+                    <> Text.pack (show depth)
+                    <> ") || '7' || repeat(']', "
+                    <> Text.pack (show depth)
+                    <> "))::JSON::VARIANT FROM range(10000)"
+                )
+        try (query_ conn (rows (130 :: Int)) :: IO [Only FieldValue]) >>= \case
           Left SQLError{sqlErrorMessage, sqlErrorType} -> do
-            assertBool (Text.unpack sqlErrorMessage) ("expression depth" `Text.isInfixOf` sqlErrorMessage)
-            sqlErrorType @?= Just ErrorQueryBinder
+            assertBool (Text.unpack sqlErrorMessage) ("maximum recursion depth" `Text.isInfixOf` sqlErrorMessage)
+            sqlErrorType @?= Just ErrorInputInvalid
           Right result -> assertFailure ("expected the error of the VARIANT reader, got " <> show (length result) <> " rows")
         (query_ conn "SELECT 42" :: IO [Only Int]) >>= (@?= [Only 42])
-        _ <- execute_ conn "SET GLOBAL max_expression_depth = 1000"
-        (length <$> (query_ conn rows :: IO [Only FieldValue])) >>= (@?= 10000)
-    , testCase "a failure of the reader of a later chunk of a stream gives the error of DuckDB" $
-        withEnvironment \environment -> withInstance environment [] \instance' ->
-          withConnectionOn instance' \conn -> withConnectionOn instance' \other -> do
-            _ <- execute_ conn "SET SESSION max_expression_depth = 1000"
-            -- Metadata reuses its prepared plan. The unusual key needs the
-            -- extraction query, which binds again for each chunk. A lower
-            -- GLOBAL depth fails that bind after the first chunk.
-            let step count (Only (_ :: FieldValue)) = do
-                  when (count == 0) $ do
-                    _ <- execute_ other "SET GLOBAL max_expression_depth = 3"
-                    pure ()
-                  pure (count + 1)
-            let rows = "SELECT json_object('', i)::VARIANT FROM range(10000) t(i)"
-            try (Streaming.fold_ conn rows (0 :: Int) step) >>= \case
-              Left SQLError{sqlErrorMessage} -> assertBool (Text.unpack sqlErrorMessage) ("expression depth" `Text.isInfixOf` sqlErrorMessage)
-              Right count -> assertFailure ("expected the error of the VARIANT reader, got " <> show count <> " rows")
-            (query_ conn "SELECT 42" :: IO [Only Int]) >>= (@?= [Only 42])
-            _ <- execute_ conn "SET GLOBAL max_expression_depth = 1000"
-            (length <$> (query_ conn rows :: IO [Only FieldValue])) >>= (@?= 10000)
+        (length <$> (query_ conn (rows (2 :: Int)) :: IO [Only FieldValue])) >>= (@?= 10000)
+    , testCase "a failure of the reader of a later chunk of a stream gives the error of DuckDB" $ withConnectionWithConfig ":memory:" [("threads", "1")] \conn -> do
+        -- The first chunks hold shallow values. A later chunk holds values
+        -- that are too deep for the VARIANT reader.
+        let rows = "SELECT CASE WHEN i < 5000 THEN i::VARIANT ELSE (repeat('[', 130) || '7' || repeat(']', 130))::JSON::VARIANT END FROM range(10000) t(i)"
+            step count (Only (_ :: FieldValue)) = pure (count + 1)
+        try (Streaming.fold_ conn rows (0 :: Int) step) >>= \case
+          Left SQLError{sqlErrorMessage} -> assertBool (Text.unpack sqlErrorMessage) ("maximum recursion depth" `Text.isInfixOf` sqlErrorMessage)
+          Right count -> assertFailure ("expected the error of the VARIANT reader, got " <> show count <> " rows")
+        (query_ conn "SELECT 42" :: IO [Only Int]) >>= (@?= [Only 42])
     , testCase "ENUM labels read as the cast to VARCHAR in each chunk, execution, list, and map key" $ withConnectionWithConfig ":memory:" [("threads", "1")] \conn ->
         -- 5000 rows are three chunks. Each row has another label of a
         -- dictionary of 16-bit or 32-bit indexes. See Note [ENUM labels] in

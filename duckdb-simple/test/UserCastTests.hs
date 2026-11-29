@@ -30,7 +30,7 @@ import Database.DuckDB.Simple
 import qualified Database.DuckDB.Simple.Config as Config
 import qualified Database.DuckDB.Simple.Copy as Copy
 import Database.DuckDB.Simple.FromField (Field (..), FieldValue (..), returnError)
-import Database.DuckDB.Simple.Geometry (RawGeometry (..))
+import Database.DuckDB.Simple.Geometry (RawGeography (..), RawGeometry (..))
 import Database.DuckDB.Simple.LogicalRep (LogicalTypeRep (..), StructField (..), StructValue (..))
 import Database.DuckDB.Simple.Pragma (PragmaCallback (..), registerPragmaFunction)
 import qualified Database.DuckDB.Simple.Streaming as Streaming
@@ -57,6 +57,13 @@ userCastTests =
         -- A GEOMETRY with a CRS has another type, so this cast is not used for it.
         (query conn "SELECT ST_SetCRS(ST_GeomFromWKB(?), 'local grid')" (Only pointWKB) :: IO [Only RawGeometry])
           >>= (@?= [Only point{rawGeometryCRS = Just "local grid"}])
+        readIORef calls >>= (@?= 0)
+    , testCase "a cast from GEOGRAPHY to BLOB does not change a GEOGRAPHY result" $ withConnection ":memory:" \conn -> do
+        calls <- nullCast conn (R.TypeExpression "GEOGRAPHY") (R.TypeExpression "BLOB")
+        let geography = RawGeography pointWKB Nothing
+        (query_ conn "SELECT 'POINT (1 2)'::GEOGRAPHY" :: IO [Only (Maybe RawGeography)]) >>= (@?= [Only (Just geography)])
+        (query_ conn "SELECT {'g': 'POINT (1 2)'::GEOGRAPHY}" :: IO [Only FieldValue])
+          >>= (@?= [Only (FieldStruct (oneField "g" (LogicalTypeGeography Nothing) (FieldGeography geography)))])
         readIORef calls >>= (@?= 0)
     , testCase "a cast from GEOMETRY('OGC:CRS84') to BLOB does not change a GEOMETRY('OGC:CRS84') result" $
         withConnection ":memory:" \conn -> do

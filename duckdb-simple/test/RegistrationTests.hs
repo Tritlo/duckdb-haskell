@@ -26,7 +26,9 @@ import Database.DuckDB.Simple.Generic (DuckValue (..), ViaDuckDB (..))
 import Database.DuckDB.Simple.Internal (withBytes, withConnectionFactory, withConnectionHandle)
 import qualified Database.DuckDB.Simple.Logging as Logging
 import Database.DuckDB.Simple.LogicalRep (LogicalTypeRep (..), StructValue, UnionValue)
+import qualified Database.DuckDB.Simple.ObjectCache as ObjectCache
 import qualified Database.DuckDB.Simple.QueryMetrics as Metrics
+import qualified Database.DuckDB.Simple.Secret as Secret
 import qualified Database.DuckDB.Simple.V2.FunctionDocs as Docs
 import qualified Database.DuckDB.Simple.V2.Logging as V2Logging
 import qualified Database.DuckDB.Simple.V2.Pragma as Pragma
@@ -58,6 +60,13 @@ registrationTests =
     , testCase "aggregate grouped and window execution" testAggregate
     , testCase "aggregate registration cleanup follows callback ownership" testAggregateCleanup
     , testCase "table state and typed default parameter" testTable
+    , testCase "a table function reports plan text and scan metrics" testTablePlanAndMetrics
+    , testCase "a Haskell secret type creates secrets that DuckDB stores and finds" testSecrets
+    , testCase "the object cache keeps one value for each type and key" testObjectCache
+    , testCase "a callback reads the object cache through its context" testContextObjectCache
+    , testCase "an operator transforms the arguments of each call" testOperatorArguments
+    , testCase "an operator over a table writes held-back rows in finalize" testOperatorFinalize
+    , testCase "a table function takes a stability through its configure action" testTableStability
     , testCase "custom type and normal and try cast" testCast
     , testCase "a composite value with a member of a custom type binds with no registered cast" testCastAliasMembers
     , testCase "a second cast for the same pair of types has no effect" testCastSecond
@@ -118,7 +127,7 @@ testScalar = withConnection ":memory:" \connection -> do
     R.registerScalarFunctionWith
       target
       ( \function -> do
-          R.withIdentifier "managed_target_default" (R.checked . c_duckdb_v2_scalar_function_set_name function)
+          R.withText "managed_target_default" (\text textLength -> R.checked (c_duckdb_v2_scalar_function_set_name function text textLength))
           R.output (c_duckdb_v2_scalar_function_get_signature function) >>= R.configureFunctionSignature factory (scalarSignature [left])
       )
       (R.scalarCallbacks scalarSum)
@@ -160,7 +169,7 @@ testScalarResolution = withConnection ":memory:" \connection -> do
     R.registerScalarFunctionWith
       target
       ( \function -> do
-          R.withIdentifier "managed_resolved" (R.checked . c_duckdb_v2_scalar_function_set_name function)
+          R.withText "managed_resolved" (\text textLength -> R.checked (c_duckdb_v2_scalar_function_set_name function text textLength))
           R.output (c_duckdb_v2_scalar_function_get_signature function) >>= R.configureFunctionSignature factory signature
           docs <- R.output (c_duckdb_v2_scalar_function_get_docs function)
           Docs.setFunctionDocs docs (Docs.FunctionDocs (Just "Preserve the input type.") [("Example", "SELECT managed_resolved(42)")] ["test"])
@@ -238,7 +247,7 @@ testStatistics = withConnection ":memory:" \connection -> do
     R.registerScalarFunctionWithStats
       target
       ( \function -> do
-          R.withIdentifier "managed_stats_scalar" (R.checked . c_duckdb_v2_scalar_function_set_name function)
+          R.withText "managed_stats_scalar" (\text textLength -> R.checked (c_duckdb_v2_scalar_function_set_name function text textLength))
           R.output (c_duckdb_v2_scalar_function_get_signature function)
             >>= R.configureFunctionSignature factory (scalarSignature [R.parameter "value" bigint])
       )
@@ -247,7 +256,7 @@ testStatistics = withConnection ":memory:" \connection -> do
     R.registerAggregateFunctionWithStats
       target
       ( \function -> do
-          R.withIdentifier "managed_stats_sum" (R.checked . c_duckdb_v2_aggregate_function_set_name function)
+          R.withText "managed_stats_sum" (\text textLength -> R.checked (c_duckdb_v2_aggregate_function_set_name function text textLength))
           R.output (c_duckdb_v2_aggregate_function_get_signature function)
             >>= R.configureFunctionSignature factory (scalarSignature [R.parameter "value" bigint])
       )
@@ -256,7 +265,7 @@ testStatistics = withConnection ":memory:" \connection -> do
     R.registerTableFunctionWithStats
       target
       ( \function -> do
-          R.withIdentifier "managed_stats_scan" (R.checked . c_duckdb_v2_table_function_set_name function)
+          R.withText "managed_stats_scan" (\text textLength -> R.checked (c_duckdb_v2_table_function_set_name function text textLength))
           R.output (c_duckdb_v2_table_function_get_signature function)
             >>= R.configureFunctionSignature factory (R.FunctionSignature [R.parameter "count" bigint] Nothing)
       )
@@ -309,7 +318,7 @@ testPragma = withConnection ":memory:" \connection -> do
   Pragma.registerPragmaFunctionWith
     (R.ConnectionTarget connection)
     ( \function -> do
-        R.withIdentifier "managed_exec" (R.checked . c_duckdb_v2_pragma_function_set_name function)
+        R.withText "managed_exec" (\text textLength -> R.checked (c_duckdb_v2_pragma_function_set_name function text textLength))
         docs <- R.output (c_duckdb_v2_pragma_function_get_docs function)
         Docs.setFunctionDocs docs Docs.defaultFunctionDocs{Docs.functionDescription = Just "Count calls."}
     )
@@ -348,6 +357,14 @@ testMetrics = withConnection ":memory:" \connection -> do
         , Just value <- [lookup "operator.intermediate_rows" (Metrics.metricsValues node)]
         ]
   scanRows @?= [FieldWord64 10]
+  -- The rendered profile names the query and has the format that the call asks for.
+  json <- Metrics.profilingInformation connection "json"
+  assertBool (Text.unpack json) ("{" `Text.isPrefixOf` Text.strip json && "sum(i)" `Text.isInfixOf` json)
+  tree <- Metrics.profilingInformation connection ""
+  assertBool (Text.unpack tree) ("RANGE" `Text.isInfixOf` tree)
+  try (Metrics.profilingInformation connection "no_such_format") >>= \case
+    Left err -> sqlErrorType err @?= Just ErrorInputInvalid
+    Right text -> assertFailure ("expected an unknown format error, got " <> Text.unpack text)
   Metrics.enableProfiling connection False
   query_ connection "SELECT 2::BIGINT" >>= (@?= [Only (2 :: Int64)])
   empty <- Metrics.queryMetrics connection
@@ -411,7 +428,7 @@ testAggregateCleanup = do
     let target = R.ConnectionTarget connection
     R.withRegistrationFactory target \factory -> do
       let configure name function = do
-            R.withIdentifier name (R.checked . c_duckdb_v2_aggregate_function_set_name function)
+            R.withText name (\text textLength -> R.checked (c_duckdb_v2_aggregate_function_set_name function text textLength))
             signature <- R.output (c_duckdb_v2_aggregate_function_get_signature function)
             R.configureFunctionSignature factory (scalarSignature [R.parameter "value" bigint]) signature
       R.registerAggregateFunctionWithCleanup target (release "used") (configure "managed_owned_sum") sumCallbacks
@@ -447,18 +464,20 @@ tableDefinition = (R.tableCallbacks bind execute){R.tableInitGlobalCallback = Ju
         R.output (c_duckdb_v2_value_get_bigint value)
       R.setCallbackState (c_duckdb_v2_function_bind_set_bind_data input) (amount :: Int64)
       bracket
-        ( R.output (c_duckdb_v2_context_get_factory context) >>= \factory -> R.output (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (ConstPtr nullPtr) (ConstPtr nullPtr) 0)
+        ( R.output (c_duckdb_v2_context_get_factory context) >>= \factory ->
+            R.output
+              (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr nullPtr) 0)
         )
         (R.destroy c_duckdb_v2_logical_type_destroy)
-        \dtype -> R.withIdentifier "amount" \name -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name dtype)
+        \dtype -> R.withText "amount" \name nameLength -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name nameLength dtype)
     initialize info _ = do
-      amount <- R.getCallbackState (c_duckdb_v2_table_function_init_global_get_bind_data info)
+      amount <- R.getCallbackState (c_duckdb_v2_data_source_init_global_get_bind_data info)
       state <- newIORef (Just (amount :: Int64))
-      R.setCallbackState (c_duckdb_v2_table_function_init_global_set_global_state info) state
+      R.setCallbackState (c_duckdb_v2_data_source_init_global_set_global_state info) state
     execute info _ = do
-      state <- R.getCallbackState (c_duckdb_v2_table_function_exec_get_global_state info) :: IO (IORef (Maybe Int64))
+      state <- R.getCallbackState (c_duckdb_v2_data_source_exec_get_global_state info) :: IO (IORef (Maybe Int64))
       amount <- atomicModifyIORef' state (\value -> (Nothing, value))
-      chunk <- R.output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+      chunk <- R.output (c_duckdb_v2_data_source_exec_get_output_chunk info)
       vector <- R.output (c_duckdb_v2_data_chunk_get_vector chunk 0)
       writeIntegers vector (maybe [] (\count -> [42 .. 41 + count]) amount)
 
@@ -468,6 +487,169 @@ testTable = withConnection ":memory:" \connection -> do
   R.registerTableFunction connection "managed_scan" [count] tableDefinition
   query_ connection "SELECT amount FROM managed_scan()" >>= (@?= map Only ([42, 43, 44] :: [Int64]))
   query_ connection "SELECT amount FROM managed_scan(count := 1)" >>= (@?= [Only (42 :: Int64)])
+
+testTablePlanAndMetrics :: Assertion
+testTablePlanAndMetrics = withConnection ":memory:" \connection -> do
+  let report info = do
+        amount <- R.getCallbackState (c_duckdb_v2_table_function_to_string_get_bind_data info) :: IO Int64
+        R.withText "Rows" \key keyLength -> R.withText (Text.pack (show amount)) \value valueLength ->
+          R.checked (c_duckdb_v2_table_function_to_string_set info key keyLength value valueLength)
+      metrics info _ = R.withText "operator.rows_scanned" \name nameLength ->
+        R.checked (c_duckdb_v2_data_source_metrics_set info name nameLength 7)
+      callbacks = tableDefinition{R.tableToStringCallback = Just report, R.tableMetricsCallback = Just metrics}
+  R.registerTableFunction connection "managed_explained" [R.parameter "count" bigint] callbacks
+  plan <- query_ connection "EXPLAIN SELECT amount FROM managed_explained(5)" :: IO [(Text, Text)]
+  assertBool (show plan) (any (\(_, text) -> "Rows" `Text.isInfixOf` text && "5" `Text.isInfixOf` text) plan)
+  Metrics.enableProfiling connection True
+  query_ connection "SELECT amount FROM managed_explained(2)" >>= (@?= map Only ([42, 43] :: [Int64]))
+  snapshot <- Metrics.queryMetrics connection
+  let scanned = [value | node <- nodes snapshot, Just value <- [lookup "operator.rows_scanned" (Metrics.metricsValues node)]]
+  assertBool (show scanned) (FieldWord64 7 `elem` scanned)
+  where
+    nodes node = node : concatMap nodes (Metrics.metricsChildren node)
+
+testSecrets :: Assertion
+testSecrets = withConnection ":memory:" \connection -> do
+  let secretType =
+        Secret.SecretType
+          { Secret.secretTypeName = "haskell_token"
+          , Secret.secretTypeProvider = "config"
+          , Secret.secretTypeDefault = True
+          , Secret.secretTypeParameters = [("token", R.TypeExpression "VARCHAR")]
+          , Secret.secretTypeCreate = \request ->
+              pure ([(key, upper value) | (key, value) <- Secret.secretValues request], ["token"])
+          }
+      upper (FieldText text) = FieldText (Text.toUpper text)
+      upper value = value
+  Secret.registerSecretType connection secretType
+  void (execute_ connection "CREATE SECRET from_sql (TYPE haskell_token, TOKEN 'abc', SCOPE 's3://bucket')")
+  Just stored <- Secret.getSecret connection "from_sql"
+  Secret.secretType stored @?= "haskell_token"
+  Secret.secretProvider stored @?= "config"
+  Secret.secretScope stored @?= ["s3://bucket"]
+  Secret.secretValues stored @?= [("token", FieldText "ABC")]
+  Secret.secretRedactedKeys stored @?= ["token"]
+  created <-
+    Secret.createSecret
+      connection
+      Secret.SecretConflictError
+      (Secret.secret "haskell_token"){Secret.secretName = "from_haskell", Secret.secretValues = [("token", FieldText "xyz")]}
+  Secret.secretValues created @?= [("token", FieldText "XYZ")]
+  Just (scoped, scopedScore) <- Secret.lookupSecret connection "s3://bucket/key" "haskell_token"
+  Secret.secretName scoped @?= "from_sql"
+  Just (unscoped, unscopedScore) <- Secret.lookupSecret connection "gs://other" "haskell_token"
+  Secret.secretName unscoped @?= "from_haskell"
+  -- A secret with a matching scope scores higher than a secret with no scope.
+  assertBool (show (scopedScore, unscopedScore)) (scopedScore > unscopedScore)
+  Secret.getSecret connection "missing" >>= (@?= Nothing)
+  query_ connection "SELECT name FROM duckdb_secrets() ORDER BY name" >>= (@?= map Only ["from_haskell", "from_sql" :: Text])
+
+testObjectCache :: Assertion
+testObjectCache = withEnvironment \environment -> withInstance environment [] \inst -> do
+  runs <- newIORef (0 :: Int)
+  let make = atomicModifyIORef' runs (\n -> (n + 1, ())) >> pure (42 :: Int)
+  ObjectCache.cachedObject inst "answer" make >>= (@?= 42)
+  ObjectCache.cachedObject inst "answer" make >>= (@?= 42)
+  readIORef runs >>= (@?= 1)
+  -- Another type has its own keys.
+  ObjectCache.cachedObject inst "answer" (pure ("text" :: Text)) >>= (@?= "text")
+  ObjectCache.deleteCachedObject (Proxy @Int) inst "answer"
+  ObjectCache.cachedObject inst "answer" make >>= (@?= 42)
+  readIORef runs >>= (@?= 2)
+  -- A failed action keeps no value.
+  try (ObjectCache.cachedObject inst "failed" (throwIO (userError "no value") :: IO Int)) >>= \case
+    Left (_ :: SQLError) -> pure ()
+    Right value -> assertFailure ("expected an error, got " <> show value)
+  ObjectCache.cachedObject inst "failed" (pure (7 :: Int)) >>= (@?= 7)
+
+-- | The bind callback of a table function takes its amount from the object
+-- cache of the instance. The action of the key runs one time for two queries.
+testContextObjectCache :: Assertion
+testContextObjectCache = withConnection ":memory:" \connection -> do
+  runs <- newIORef (0 :: Int)
+  let bind input result context = do
+        _ <- ObjectCache.contextCachedObject context "bind" (atomicModifyIORef' runs (\n -> (n + 1, ())) >> pure (1 :: Int64))
+        R.tableBindCallback tableDefinition input result context
+  R.registerTableFunction connection "managed_cached" [R.parameter "count" bigint] tableDefinition{R.tableBindCallback = bind}
+  query_ connection "SELECT amount FROM managed_cached(2)" >>= (@?= map Only ([42, 43] :: [Int64]))
+  query_ connection "SELECT amount FROM managed_cached(1)" >>= (@?= [Only (42 :: Int64)])
+  readIORef runs >>= (@?= 1)
+
+-- | Declare one BIGINT result column of an operator.
+operatorColumn :: Text -> R.BindCallback DuckDBV2TableFunctionBindInfoHandle
+operatorColumn column _ result context =
+  bracket
+    ( R.output (c_duckdb_v2_context_get_factory context) >>= \factory ->
+        R.output
+          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr nullPtr) 0)
+    )
+    (R.destroy c_duckdb_v2_logical_type_destroy)
+    \dtype ->
+      R.withText column \name nameLength -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name nameLength dtype)
+
+-- | An operator over the arguments of each call doubles its argument. Each row
+-- of the table before the call gives one call.
+testOperatorArguments :: Assertion
+testOperatorArguments = withConnection ":memory:" \connection -> do
+  let execute info _ = do
+        input <- R.output (c_duckdb_v2_operator_execute_get_input_chunk info)
+        count <- R.output (c_duckdb_v2_data_chunk_get_size input)
+        values <- R.output (c_duckdb_v2_data_chunk_get_vector input 0) >>= readIntegers (fromIntegral count)
+        outputChunk <- R.output (c_duckdb_v2_operator_execute_get_output_chunk info)
+        R.output (c_duckdb_v2_data_chunk_get_vector outputChunk 0) >>= (`writeIntegers` map (* 2) values)
+  R.registerTableInOutFunction
+    connection
+    "managed_double"
+    [R.parameter "x" bigint]
+    (R.operatorCallbacks DuckDBV2TableOperatorInputArguments (operatorColumn "doubled") execute)
+  query_ connection "SELECT doubled FROM managed_double(21::BIGINT)" >>= (@?= [Only (42 :: Int64)])
+  query_ connection "SELECT i, doubled FROM range(3) t(i), managed_double(i) ORDER BY i"
+    >>= (@?= [(0 :: Int64, 0 :: Int64), (1, 2), (2, 4)])
+
+-- | An operator over a table adds its input rows in the state of each thread,
+-- and its finalize callback writes the sum of the thread.
+testOperatorFinalize :: Assertion
+testOperatorFinalize = withConnection ":memory:" \connection -> do
+  let initialize info _ = newIORef (0 :: Int64) >>= R.setCallbackState (c_duckdb_v2_operator_init_local_set_local_state info)
+      execute info _ = do
+        total <- R.getCallbackState (c_duckdb_v2_operator_execute_get_local_state info) :: IO (IORef Int64)
+        input <- R.output (c_duckdb_v2_operator_execute_get_input_chunk info)
+        count <- R.output (c_duckdb_v2_data_chunk_get_size input)
+        values <- R.output (c_duckdb_v2_data_chunk_get_vector input 0) >>= readIntegers (fromIntegral count)
+        atomicModifyIORef' total (\sum' -> (sum' + sum values, ()))
+      finalize info _ = do
+        total <- R.getCallbackState (c_duckdb_v2_operator_finalize_get_local_state info) >>= readIORef
+        outputChunk <- R.output (c_duckdb_v2_operator_finalize_get_output_chunk info)
+        R.output (c_duckdb_v2_data_chunk_get_vector outputChunk 0) >>= (`writeIntegers` [total])
+      callbacks =
+        (R.operatorCallbacks DuckDBV2TableOperatorInputTable (operatorColumn "total") execute)
+          { R.operatorInitLocalCallback = Just initialize
+          , R.operatorFinalizeCallback = Just finalize
+          }
+  R.registerTableInOutFunction connection "managed_total" [] callbacks
+  query_ connection "SELECT sum(total)::BIGINT FROM managed_total((SELECT i FROM range(10000) t(i)))" >>= (@?= [Only (49995000 :: Int64)])
+
+-- | A table function takes the stability CONSISTENT_WITHIN_QUERY through the
+-- configure action. A key that a table function does not support raises an
+-- error.
+testTableStability :: Assertion
+testTableStability = withConnection ":memory:" \connection -> do
+  let configure function = do
+        R.withText "managed_stable" \name nameLength -> R.checked (c_duckdb_v2_table_function_set_name function name nameLength)
+        R.withRegistrationFactory (R.ConnectionTarget connection) \factory ->
+          R.output (c_duckdb_v2_table_function_get_signature function)
+            >>= R.configureFunctionSignature factory (R.FunctionSignature [R.parameter "count" bigint] Nothing)
+        R.checked
+          (c_duckdb_v2_table_function_set_property function DuckDBV2FunctionPropertyStability DuckDBV2FunctionPropertyStabilityConsistentWithinQuery)
+  R.registerTableFunctionWith (R.ConnectionTarget connection) configure tableDefinition
+  query_ connection "SELECT amount FROM managed_stable(2) UNION ALL SELECT amount FROM managed_stable(2) ORDER BY ALL"
+    >>= (@?= map Only ([42, 42, 43, 43] :: [Int64]))
+  let unsupported function =
+        R.checked
+          (c_duckdb_v2_table_function_set_property function DuckDBV2FunctionPropertyNullHandling DuckDBV2FunctionPropertyNullHandlingSpecial)
+  try (R.registerTableFunctionWith (R.ConnectionTarget connection) unsupported tableDefinition) >>= \case
+    Left err -> sqlErrorType err @?= Just ErrorInputInvalid
+    Right () -> assertFailure "expected an error for a property that a table function does not support"
 
 testCast :: Assertion
 testCast = withConnection ":memory:" \connection -> do
@@ -693,10 +875,10 @@ replacement number info _ =
   bracket (R.output (c_duckdb_v2_replacement_scan_get_name info)) (R.destroy c_duckdb_v2_qname_destroy) \name -> do
     count <- R.output (c_duckdb_v2_qname_get_part_count name)
     when (count == 1) do
-      part <- R.output (c_duckdb_v2_qname_get_part name 0) >>= R.readIdentifier
-      when (part == "managed_missing")
-        $ R.withText ("SELECT " <> Text.pack (show number) <> "::BIGINT AS amount")
-        $ R.checked . c_duckdb_v2_replacement_scan_set_subquery info
+      part <- R.outputText (c_duckdb_v2_qname_get_part name 0)
+      when (part == "managed_missing") $
+        R.withText ("SELECT " <> Text.pack (show number) <> "::BIGINT AS amount") $
+          \sql sqlLength -> R.checked (c_duckdb_v2_replacement_scan_set_subquery info sql sqlLength)
 
 testReplacement :: Assertion
 testReplacement = withEnvironment \environment -> withInstance environment [] \instance' -> do
@@ -749,7 +931,7 @@ testInvalidErrorText =
     withConnection ":memory:" \connection -> do
       withConnectionHandle connection \native -> withConnectionFactory native \factory ->
         bracket (R.output (c_duckdb_v2_scalar_function_create factory)) (R.destroy c_duckdb_v2_scalar_function_destroy) \function -> do
-          R.withIdentifier "invalid_error_text" (R.checked . c_duckdb_v2_scalar_function_set_name function)
+          R.withText "invalid_error_text" (\text textLength -> R.checked (c_duckdb_v2_scalar_function_set_name function text textLength))
           R.output (c_duckdb_v2_scalar_function_get_signature function) >>= R.configureFunctionSignature factory (scalarSignature [])
           R.checked (c_duckdb_v2_scalar_function_set_exec_callback function (DuckDBV2ScalarFunctionExecCallbackFn exec))
           R.checked (c_duckdb_v2_connection_register_scalar_function native function)
@@ -764,7 +946,7 @@ testInvalidErrorText =
     invalidText _ _ err = do
       info <- peek err
       void (c_duckdb_v2_error_info_set_code info DuckDBV2ErrorInputInvalid)
-      withBytes "bad \xff message" (void . c_duckdb_v2_error_info_set_text info)
+      withBytes "bad \xff message" (\text textLength -> void (c_duckdb_v2_error_info_set_text info text textLength))
 
 testRelease :: Assertion
 testRelease = do

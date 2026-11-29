@@ -53,6 +53,7 @@ import Database.DuckDB.Simple.Callback (
   installOptional,
   requireWorkerCallbackRuntime,
   withCallbackResources,
+  withDataSource,
   withTarget,
  )
 import Database.DuckDB.Simple.Internal (Connection)
@@ -77,14 +78,14 @@ copyToCallbacks batch flush = CopyToCallbacks Nothing Nothing Nothing batch flus
 -- | Every COPY FROM callback in the pinned V2 API. Bind and exec are required.
 data CopyFromCallbacks = CopyFromCallbacks
   { copyFromBindCallback :: ContextCallback DuckDBV2CopyFromBindInfoHandle
-  , copyFromInitGlobalCallback :: Maybe (ContextCallback DuckDBV2CopyFromInitGlobalInfoHandle)
-  , copyFromInitLocalCallback :: Maybe (ContextCallback DuckDBV2CopyFromInitLocalInfoHandle)
-  , copyFromExecCallback :: ContextCallback DuckDBV2CopyFromExecInfoHandle
-  , copyFromProgressCallback :: Maybe (ContextCallback DuckDBV2CopyFromProgressInfoHandle)
+  , copyFromInitGlobalCallback :: Maybe (ContextCallback DuckDBV2DataSourceInitGlobalInfoHandle)
+  , copyFromInitLocalCallback :: Maybe (ContextCallback DuckDBV2DataSourceInitLocalInfoHandle)
+  , copyFromExecCallback :: ContextCallback DuckDBV2DataSourceExecInfoHandle
+  , copyFromProgressCallback :: Maybe (ContextCallback DuckDBV2DataSourceProgressInfoHandle)
   }
 
 -- | Use bind and exec callbacks with no optional COPY FROM callbacks.
-copyFromCallbacks :: ContextCallback DuckDBV2CopyFromBindInfoHandle -> ContextCallback DuckDBV2CopyFromExecInfoHandle -> CopyFromCallbacks
+copyFromCallbacks :: ContextCallback DuckDBV2CopyFromBindInfoHandle -> ContextCallback DuckDBV2DataSourceExecInfoHandle -> CopyFromCallbacks
 copyFromCallbacks bind execute = CopyFromCallbacks bind Nothing Nothing execute Nothing
 
 -- | Register either direction or both. The library allocates the callback pointers. It gives their cleanup
@@ -96,7 +97,7 @@ registerCopyFunction connection name to from = do
   when (Text.null name || Text.any (== '\0') name) $ throwInvalidArgument "invalid copy function name"
   registerCopyFunctionWith
     (ConnectionTarget connection)
-    (\function -> withIdentifier name (checked . c_duckdb_v2_copy_function_set_name function))
+    (\function -> withText name (\text textLength -> checked (c_duckdb_v2_copy_function_set_name function text textLength)))
     to
     from
 
@@ -105,7 +106,7 @@ registerCopyFunction connection name to from = do
 --
 -- > V2Copy.registerCopyFunctionWith
 -- >   target
--- >   (\function -> R.withIdentifier "managed_output" (R.checked . c_duckdb_v2_copy_function_set_name function))
+-- >   (\function -> R.withText "managed_output" (\text textLength -> R.checked (c_duckdb_v2_copy_function_set_name function text textLength)))
 -- >   (Just callbacks)
 -- >   Nothing
 registerCopyFunctionWith
@@ -117,10 +118,10 @@ registerCopyFunctionWith target configure to from =
     c_duckdb_v2_copy_function_destroy
     c_duckdb_v2_connection_register_copy_function
     c_duckdb_v2_extension_register_copy_function
-    \function register ->
+    \function register -> withDataSource target \source ->
       withCallbackResources
         (requireWorkerCallbackRuntime "COPY")
-        (\allocate -> installAll (toInstallers allocate function to <> fromInstallers allocate function from))
+        (\allocate -> installAll (toInstallers allocate function to <> fromInstallers allocate function source from))
         (attachOpaque (c_duckdb_v2_copy_function_set_user_data function))
         \installCallbacks -> do
           configure function
@@ -138,7 +139,7 @@ registerCopyFunctionWith target configure to from =
 -- > withConnection ":memory:" \connection -> do
 -- >   total <- newIORef (0 :: DuckDBIdx)
 -- >   let initialize info _ = do
--- >         path <- R.output (c_duckdb_v2_copy_to_init_get_file_path info) >>= R.readText
+-- >         path <- R.outputText (c_duckdb_v2_copy_to_init_get_file_path info)
 -- >         writeFile (Text.unpack path) ""
 -- >         R.setCallbackState (c_duckdb_v2_copy_to_init_set_init_data info) total
 -- >       batch info _ = do
@@ -209,10 +210,12 @@ toInstallers allocate function (Just callbacks) =
         (c_duckdb_v2_copy_to_set_statistics_callback function)
   ]
 
--- | Allocate the configured COPY FROM callbacks before installing them.
-fromInstallers :: Allocator -> DuckDBV2CopyFunctionHandle -> Maybe CopyFromCallbacks -> [IO (IO ())]
-fromInstallers _ _ Nothing = []
-fromInstallers allocate function (Just callbacks) =
+-- | Allocate the configured COPY FROM callbacks before installing them. The
+-- scan callbacks go to the data source, and the last setter gives the data
+-- source to the copy function.
+fromInstallers :: Allocator -> DuckDBV2CopyFunctionHandle -> DuckDBV2DataSourceHandle -> Maybe CopyFromCallbacks -> [IO (IO ())]
+fromInstallers _ _ _ Nothing = []
+fromInstallers allocate function source (Just callbacks) =
   [ install
       allocate
       DuckDBV2CopyFromBindCallbackFn
@@ -221,26 +224,27 @@ fromInstallers allocate function (Just callbacks) =
   , installOptional (copyFromInitGlobalCallback callbacks) $ \callback ->
       install
         allocate
-        DuckDBV2CopyFromInitGlobalCallbackFn
-        (DuckDBV2CopyFromInitGlobalCallbackFn_Aux (guardContext callback))
-        (c_duckdb_v2_copy_from_set_init_global_callback function)
+        DuckDBV2DataSourceInitGlobalCallbackFn
+        (DuckDBV2DataSourceInitGlobalCallbackFn_Aux (guardContext callback))
+        (c_duckdb_v2_data_source_set_init_global_callback source)
   , installOptional (copyFromInitLocalCallback callbacks) $ \callback ->
       install
         allocate
-        DuckDBV2CopyFromInitLocalCallbackFn
-        (DuckDBV2CopyFromInitLocalCallbackFn_Aux (guardContext callback))
-        (c_duckdb_v2_copy_from_set_init_local_callback function)
+        DuckDBV2DataSourceInitLocalCallbackFn
+        (DuckDBV2DataSourceInitLocalCallbackFn_Aux (guardContext callback))
+        (c_duckdb_v2_data_source_set_init_local_callback source)
   , install
       allocate
-      DuckDBV2CopyFromExecCallbackFn
-      (DuckDBV2CopyFromExecCallbackFn_Aux (guardContext (copyFromExecCallback callbacks)))
-      (c_duckdb_v2_copy_from_set_exec_callback function)
+      DuckDBV2DataSourceExecCallbackFn
+      (DuckDBV2DataSourceExecCallbackFn_Aux (guardContext (copyFromExecCallback callbacks)))
+      (c_duckdb_v2_data_source_set_exec_callback source)
   , installOptional (copyFromProgressCallback callbacks) $ \callback ->
       install
         allocate
-        DuckDBV2CopyFromProgressCallbackFn
-        (DuckDBV2CopyFromProgressCallbackFn_Aux (guardContext callback))
-        (c_duckdb_v2_copy_from_set_progress_callback function)
+        DuckDBV2DataSourceProgressCallbackFn
+        (DuckDBV2DataSourceProgressCallbackFn_Aux (guardContext callback))
+        (c_duckdb_v2_data_source_set_progress_callback source)
+  , pure (checked (c_duckdb_v2_copy_from_set_data_source function source))
   ]
 
 -- | Configure a multi-file wrapper on a connection or borrowed extension target.
@@ -254,20 +258,20 @@ fromInstallers allocate function (Just callbacks) =
 -- > withConnection ":memory:" \connection -> do
 -- >   let bind input result context = do
 -- >         path <- bracket (R.output (c_duckdb_v2_function_bind_get_arg_value input 0)) (R.destroy c_duckdb_v2_value_destroy) \value ->
--- >           R.output (c_duckdb_v2_value_get_varchar value) >>= R.readText
+-- >           R.outputText (c_duckdb_v2_value_get_varchar value)
 -- >         value <- read <$> readFile (Text.unpack path) :: IO Int64
 -- >         R.setCallbackState (c_duckdb_v2_function_bind_set_bind_data input) value
 -- >         factory <- R.output (c_duckdb_v2_context_get_factory context)
 -- >         R.withTypeDeclaration factory bigint \dtype ->
--- >           R.withIdentifier "value" \name -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name dtype)
+-- >           R.withText "value" \name nameLength -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name nameLength dtype)
 -- >       initialize info _ = do
--- >         value <- R.getCallbackState (c_duckdb_v2_table_function_init_global_get_bind_data info)
+-- >         value <- R.getCallbackState (c_duckdb_v2_data_source_init_global_get_bind_data info)
 -- >         state <- newIORef (Just (value :: Int64))
--- >         R.setCallbackState (c_duckdb_v2_table_function_init_global_set_global_state info) state
+-- >         R.setCallbackState (c_duckdb_v2_data_source_init_global_set_global_state info) state
 -- >       executeRows info _ = do
--- >         state <- R.getCallbackState (c_duckdb_v2_table_function_exec_get_global_state info) :: IO (IORef (Maybe Int64))
+-- >         state <- R.getCallbackState (c_duckdb_v2_data_source_exec_get_global_state info) :: IO (IORef (Maybe Int64))
 -- >         value <- atomicModifyIORef' state (\previous -> (Nothing, previous))
--- >         chunk <- R.output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+-- >         chunk <- R.output (c_duckdb_v2_data_source_exec_get_output_chunk info)
 -- >         vector <- R.output (c_duckdb_v2_data_chunk_get_vector chunk 0)
 -- >         writeIntegers vector (maybe [] pure value)
 -- >   R.registerTableFunction
@@ -276,8 +280,8 @@ fromInstallers allocate function (Just callbacks) =
 -- >     [R.parameter "path" (R.TypeExpression "VARCHAR")]
 -- >     (R.tableCallbacks bind executeRows){R.tableInitGlobalCallback = Just initialize}
 -- >   V2Copy.registerMultiFileFunctionWith (R.ConnectionTarget connection) \function -> do
--- >     R.withText "managed_files" \(ConstPtr view) -> R.checked (c_duckdb_v2_multi_file_function_set_name function view)
--- >     R.withText "managed_single" \(ConstPtr view) -> R.checked (c_duckdb_v2_multi_file_function_set_single_file_function function view)
+-- >     R.withText "managed_files" \view viewLength -> R.checked (c_duckdb_v2_multi_file_function_set_name function view viewLength)
+-- >     R.withText "managed_single" \view viewLength -> R.checked (c_duckdb_v2_multi_file_function_set_single_file_function function view viewLength)
 -- >   writeFile "first.mock" "7"
 -- >   writeFile "second.mock" "11"
 -- >   rows <- query_ connection "SELECT value FROM managed_files('*.mock') ORDER BY value"

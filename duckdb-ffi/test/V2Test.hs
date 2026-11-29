@@ -10,12 +10,16 @@ module V2Test (
   callbackGuard,
   checked,
   consume,
+  errorText,
   countCall,
   eachPartRequired,
   expectCallbackFailure,
   failOnPurpose,
   fillDocs,
   output,
+  outputBytes,
+  outputRaw,
+  outputView,
   readArgument,
   readIntegers,
   readView,
@@ -32,6 +36,8 @@ module V2Test (
   withResult,
   withStatement,
   withType,
+  useDataSource,
+  withNames,
   withView,
 ) where
 
@@ -48,9 +54,9 @@ import Data.Word (Word64, Word8)
 import Database.DuckDB.FFI.V2
 import Foreign.C.ConstPtr (ConstPtr (..))
 import Foreign.C.String (CString, peekCStringLen, withCString, withCStringLen)
-import Foreign.C.Types (CBool (..), CInt (..))
+import Foreign.C.Types (CBool (..), CChar, CInt (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytes, free, malloc)
-import Foreign.Marshal.Array (withArray, withArrayLen)
+import Foreign.Marshal.Array (peekArray, withArray, withArrayLen)
 import Foreign.Marshal.Utils (fillBytes, with)
 import Foreign.Ptr (Ptr, castPtr, freeHaskellFunPtr, nullFunPtr, nullPtr)
 import Foreign.Storable (Storable (..))
@@ -95,13 +101,20 @@ checked action = alloca $ \err -> do
   message <-
     if info == coerce nullPtr
       then pure ""
-      else alloca $ \text -> do
-        textCode <- c_duckdb_v2_error_info_get_text info text
-        if textCode == DuckDBV2ErrorNone
-          then peek text >>= readView
-          else pure ("diagnostic failed: " <> show textCode)
+      else alloca $ \text ->
+        alloca $ \len -> do
+          textCode <- c_duckdb_v2_error_info_get_text info text len
+          if textCode == DuckDBV2ErrorNone
+            then (,) <$> peek text <*> peek len >>= readView
+            else pure ("diagnostic failed: " <> show textCode)
   void (c_duckdb_v2_error_info_destroy err)
   unless (code == DuckDBV2ErrorNone) $ assertFailure (show code <> ": " <> message)
+
+-- | Read the text of an error.
+errorText :: (HasCallStack) => DuckDBV2ErrorInfoHandle -> IO String
+errorText info = alloca $ \text -> alloca $ \len -> do
+  c_duckdb_v2_error_info_get_text info text len >>= (@?= DuckDBV2ErrorNone)
+  (,) <$> peek text <*> peek len >>= readView
 
 withHandle
   :: (HasCallStack, Storable a, Eq a, Coercible (Ptr Void) a)
@@ -119,10 +132,10 @@ withInstance action =
   withHandle c_duckdb_v2_environment_create c_duckdb_v2_environment_destroy $ \env ->
     withHandle (c_duckdb_v2_instance_create env) c_duckdb_v2_instance_destroy $ \instanceHandle -> do
       config <- output (c_duckdb_v2_instance_get_config instanceHandle)
-      withView "threads" $ \name -> withView "2" $ \setting ->
-        checked (c_duckdb_v2_config_set_option_text config (coerce name) setting DuckDBV2SettingScopeDefault)
-      withView ":memory:" $ \path ->
-        checked (c_duckdb_v2_instance_attach instanceHandle (coerce nullPtr) path (coerce nullPtr) (CBool 1))
+      withView "threads" $ \name nameLen -> withView "2" $ \setting settingLen ->
+        checked (c_duckdb_v2_config_set_option_text config name nameLen setting settingLen DuckDBV2SettingScopeDefault)
+      withView ":memory:" $ \path pathLen ->
+        checked (c_duckdb_v2_instance_attach instanceHandle (coerce nullPtr) 0 path pathLen (coerce nullPtr) (CBool 1))
       action instanceHandle
 
 withConnection :: (DuckDBV2ConnectionHandle -> IO a) -> IO a
@@ -135,29 +148,72 @@ withFactory conn action = output (c_duckdb_v2_connection_get_factory conn) >>= a
 
 -- | Create a logical type from its SQL text.
 withType :: DuckDBV2FactoryHandle -> String -> (DuckDBV2LogicalTypeHandle -> IO a) -> IO a
-withType factory text action = withView text $ \view ->
-  withHandle (c_duckdb_v2_factory_create_type_from_text factory view) c_duckdb_v2_logical_type_destroy action
+withType factory text action = withView text $ \view viewLen ->
+  withHandle (c_duckdb_v2_factory_create_type_from_text factory view viewLen) c_duckdb_v2_logical_type_destroy action
 
-withView :: String -> (PtrConst DuckDBV2Str -> IO a) -> IO a
-withView text action = withCStringLen text $ \(ptr, len) -> with (DuckDBV2Str (ConstPtr ptr) (fromIntegral len)) (action . ConstPtr)
+withView :: String -> (PtrConst CChar -> DuckDBIdx -> IO a) -> IO a
+withView text action = withCStringLen text $ \(ptr, len) -> action (ConstPtr ptr) (fromIntegral len)
 
--- | Pass raw bytes as a view, without a text encoding.
-withBytes :: [Word8] -> (PtrConst DuckDBV2Str -> IO a) -> IO a
-withBytes bytes action = withArrayLen bytes $ \len ptr -> with (DuckDBV2Str (ConstPtr (castPtr ptr)) (fromIntegral len)) (action . ConstPtr)
+-- | Pass raw bytes as a pointer and a length, without a text encoding.
+withBytes :: [Word8] -> (PtrConst CChar -> DuckDBIdx -> IO a) -> IO a
+withBytes bytes action = withArrayLen bytes $ \len ptr -> action (ConstPtr (castPtr ptr)) (fromIntegral len)
 
-readView :: DuckDBV2Str -> IO String
-readView (DuckDBV2Str ptr len)
+readView :: (PtrConst CChar, DuckDBIdx) -> IO String
+readView (ptr, len)
   | len == 0 = pure ""
   | otherwise = peekCStringLen (coerce ptr, fromIntegral len)
 
+-- | Run a call with an output string, which is a pointer and a length, and read it as text.
+outputView :: (HasCallStack) => (Ptr (PtrConst CChar) -> Ptr DuckDBIdx -> Ptr DuckDBV2ErrorInfoHandle -> IO DuckDBV2Error) -> IO String
+outputView action = outputRaw action >>= readView
+
+-- | Run a call with an output string and return its pointer and length.
+outputRaw
+  :: (HasCallStack)
+  => (Ptr (PtrConst CChar) -> Ptr DuckDBIdx -> Ptr DuckDBV2ErrorInfoHandle -> IO DuckDBV2Error) -> IO (PtrConst CChar, DuckDBIdx)
+outputRaw action = alloca $ \ptr -> alloca $ \len -> do
+  checked (action ptr len)
+  (,) <$> peek ptr <*> peek len
+
+-- | Run a call with an output string and read its bytes. The text decoding of the host does not apply.
+outputBytes :: (HasCallStack) => (Ptr (PtrConst CChar) -> Ptr DuckDBIdx -> Ptr DuckDBV2ErrorInfoHandle -> IO DuckDBV2Error) -> IO [Word8]
+outputBytes action = alloca $ \ptr -> alloca $ \len -> do
+  checked (action ptr len)
+  ConstPtr bytes <- peek ptr
+  count <- peek len
+  peekArray (fromIntegral count) (castPtr bytes)
+
 withStatement :: DuckDBV2ConnectionHandle -> String -> (DuckDBV2SqlStatementHandle -> IO a) -> IO a
-withStatement conn sql action = withCString sql $ \text ->
-  withHandle (c_duckdb_v2_parse_sql conn (ConstPtr text) 1) c_duckdb_v2_statement_iterator_destroy $ \iterator ->
+withStatement conn sql action = withView sql $ \text textLen ->
+  withHandle (c_duckdb_v2_parse_sql conn text textLen 1) c_duckdb_v2_statement_iterator_destroy $ \iterator ->
     withHandle (c_duckdb_v2_statement_iterator_next iterator) c_duckdb_v2_sql_statement_destroy action
+
+-- | Create a data source and configure it. Then attach it to a function. The function keeps a copy, so the
+-- data source ends before the function does.
+useDataSource
+  :: (HasCallStack)
+  => DuckDBV2FactoryHandle
+  -> (DuckDBV2DataSourceHandle -> Ptr DuckDBV2ErrorInfoHandle -> IO DuckDBV2Error)
+  -> (DuckDBV2DataSourceHandle -> IO ())
+  -> IO ()
+useDataSource factory attach configure =
+  withHandle (c_duckdb_v2_data_source_create factory) c_duckdb_v2_data_source_destroy $ \source -> do
+    configure source
+    checked (attach source)
+
+-- | Pass names as the pointer array and the length array of the named parameters.
+withNames :: [String] -> (PtrConst (PtrConst CChar) -> PtrConst DuckDBIdx -> IO a) -> IO a
+withNames names action = go names []
+  where
+    go [] acc = withArray (reverse (map fst acc)) $ \ptrs -> withArray (reverse (map snd acc)) $ \lens -> action (ConstPtr ptrs) (ConstPtr lens)
+    go (n : rest) acc = withView n $ \ptr len -> go rest ((ptr, len) : acc)
 
 withResult :: DuckDBV2ConnectionHandle -> String -> (DuckDBV2ResultHandle -> IO a) -> IO a
 withResult conn sql action = withStatement conn sql $ \statement ->
-  withHandle (c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) 0) c_duckdb_v2_result_destroy action
+  withHandle
+    (c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
+    c_duckdb_v2_result_destroy
+    action
 
 output :: (HasCallStack, Storable a) => (Ptr a -> Ptr DuckDBV2ErrorInfoHandle -> IO DuckDBV2Error) -> IO a
 output action = alloca $ \slot -> checked (action slot) >> peek slot
@@ -233,15 +289,13 @@ statementError conn sql = withStatement conn sql $ \statement -> alloca $ \resul
         c_duckdb_v2_result_destroy result >>= (@?= DuckDBV2ErrorNone)
         c_duckdb_v2_error_info_destroy err >>= (@?= DuckDBV2ErrorNone)
   flip finally cleanUp $ do
-    executed <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) 0 result err
+    executed <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 result err
     code <- if executed == DuckDBV2ErrorNone then fetch else pure executed
     info <- peek err
     message <-
       if code == DuckDBV2ErrorNone || info == coerce nullPtr
         then pure ""
-        else alloca $ \text -> do
-          c_duckdb_v2_error_info_get_text info text >>= (@?= DuckDBV2ErrorNone)
-          peek text >>= readView
+        else errorText info
     pure (code, message)
 
 testEnvironment :: IO ()
@@ -262,9 +316,9 @@ testQuery = withConnection $ \conn ->
   withResult conn "SELECT CASE WHEN i % 3 = 0 THEN NULL ELSE i END::BIGINT AS amount FROM range(10) t(i) WHERE i % 2 = 0 ORDER BY i" $ \result -> do
     withHandle (c_duckdb_v2_result_get_schema result) c_duckdb_v2_schema_destroy $ \schema -> do
       output (c_duckdb_v2_schema_get_count schema) >>= (@?= 1)
-      alloca $ \name -> do
-        ty <- output (c_duckdb_v2_schema_get_field schema 0 name)
-        peek name >>= (readView . coerce) >>= (@?= "amount")
+      alloca $ \name -> alloca $ \nameLen -> do
+        ty <- output (c_duckdb_v2_schema_get_field schema 0 name nameLen)
+        (,) <$> peek name <*> peek nameLen >>= readView >>= (@?= "amount")
         output (c_duckdb_v2_logical_type_get_id ty) >>= (@?= DuckDBV2LogicalTypeIdBigInt)
     readIntegers result >>= (@?= [Nothing, Just 2, Just 4, Nothing, Just 8])
     readIntegers result >>= (@?= [])
@@ -284,7 +338,7 @@ testCancellation :: IO ()
 testCancellation = withConnection $ \conn -> withResult conn "SELECT i::BIGINT FROM range(100000) t(i)" $ \result -> do
   withStatement conn "SELECT 9::BIGINT" $ \statement -> alloca $ \slot -> do
     poke slot (coerce nullPtr)
-    code <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) 0 slot (coerce nullPtr)
+    code <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 slot (coerce nullPtr)
     code @?= DuckDBV2ErrorResourceInUse
     peek slot >>= (@?= coerce nullPtr)
   checked (c_duckdb_v2_connection_interrupt conn)
@@ -302,17 +356,17 @@ testPrepared = withConnection $ \conn -> withFactory conn $ \factory ->
       output (c_duckdb_v2_prepared_statement_reuses_plan prepared) >>= (@?= CBool 1)
       forM_ [40, 41] $ \amount ->
         withHandle (c_duckdb_v2_value_create_bigint factory amount) c_duckdb_v2_value_destroy $ \value ->
-          withView "amount" $ \name -> withArray [value] $ \values ->
-            withHandle (c_duckdb_v2_prepared_statement_execute prepared (coerce name) (ConstPtr values) 1) c_duckdb_v2_result_destroy $ \result ->
+          withNames ["amount"] $ \names lens -> withArray [value] $ \values ->
+            withHandle (c_duckdb_v2_prepared_statement_execute prepared names lens (ConstPtr values) 1) c_duckdb_v2_result_destroy $ \result ->
               readIntegers result >>= (@?= [Just (amount + 1)])
 
 testStrings :: IO ()
-testStrings = withConnection $ \conn -> withFactory conn $ \factory -> withView "alpha\0omega" $ \input ->
-  withHandle (c_duckdb_v2_value_create_varchar factory input) c_duckdb_v2_value_destroy $ \value -> do
-    output (c_duckdb_v2_value_get_varchar value) >>= readView >>= (@?= "alpha\0omega")
+testStrings = withConnection $ \conn -> withFactory conn $ \factory -> withView "alpha\0omega" $ \input inputLen ->
+  withHandle (c_duckdb_v2_value_create_varchar factory input inputLen) c_duckdb_v2_value_destroy $ \value -> do
+    outputView (c_duckdb_v2_value_get_varchar value) >>= (@?= "alpha\0omega")
     withStatement conn "SELECT length($text)::BIGINT" $ \statement ->
-      withView "text" $ \name -> withArray [value] $ \values ->
-        withHandle (c_duckdb_v2_statement_execute conn statement (coerce name) (ConstPtr values) 1) c_duckdb_v2_result_destroy $ \result ->
+      withNames ["text"] $ \names lens -> withArray [value] $ \values ->
+        withHandle (c_duckdb_v2_statement_execute conn statement names lens (ConstPtr values) 1) c_duckdb_v2_result_destroy $ \result ->
           readIntegers result >>= (@?= [Just 11])
 
 testNumericStructures :: IO ()
@@ -334,7 +388,7 @@ testError :: IO ()
 testError = withConnection $ \conn -> withStatement conn "SELECT absent_column" $ \statement -> alloca $ \result -> alloca $ \err -> do
   poke result (coerce nullPtr)
   poke err (coerce nullPtr)
-  code <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) 0 result err
+  code <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 result err
   code @?= DuckDBV2ErrorQueryBinder
   peek result >>= (@?= coerce nullPtr)
   info <- peek err
@@ -342,10 +396,8 @@ testError = withConnection $ \conn -> withStatement conn "SELECT absent_column" 
   alloca $ \stored -> do
     c_duckdb_v2_error_info_get_code info stored >>= (@?= DuckDBV2ErrorNone)
     peek stored >>= (@?= code)
-  alloca $ \text -> do
-    c_duckdb_v2_error_info_get_text info text >>= (@?= DuckDBV2ErrorNone)
-    message <- peek text >>= readView
-    assertBool "error identifies the missing column" ("absent_column" `isInfixOf` message)
+  message <- errorText info
+  assertBool "error identifies the missing column" ("absent_column" `isInfixOf` message)
   c_duckdb_v2_error_info_destroy err >>= (@?= DuckDBV2ErrorNone)
   peek err >>= (@?= coerce nullPtr)
 
@@ -362,12 +414,12 @@ argCounts getter = alloca $ \fixed -> alloca $ \variadic -> alloca $ \named -> a
 fillDocs :: DuckDBV2FunctionDocsHandle -> IO ()
 fillDocs docs = do
   assertBool "the documentation is non-null" (docs /= coerce nullPtr)
-  withView "Adds one." $ \description -> checked (c_duckdb_v2_function_docs_set_description docs description)
-  withView "Replaces the description." $ \description -> checked (c_duckdb_v2_function_docs_set_description docs description)
-  withView "basic" $ \title -> withView "SELECT v2_plus_one(1)" $ \example ->
-    checked (c_duckdb_v2_function_docs_add_example docs title example)
-  withView "SELECT v2_plus_one(2)" $ \example -> checked (c_duckdb_v2_function_docs_add_example docs (ConstPtr nullPtr) example)
-  withView "numeric" $ \category -> checked (c_duckdb_v2_function_docs_add_category docs category)
+  withView "Adds one." $ \description descriptionLen -> checked (c_duckdb_v2_function_docs_set_description docs description descriptionLen)
+  withView "Replaces the description." $ \description descriptionLen -> checked (c_duckdb_v2_function_docs_set_description docs description descriptionLen)
+  withView "basic" $ \title titleLen -> withView "SELECT v2_plus_one(1)" $ \example exampleLen ->
+    checked (c_duckdb_v2_function_docs_add_example docs title titleLen example exampleLen)
+  withView "SELECT v2_plus_one(2)" $ \example exampleLen -> checked (c_duckdb_v2_function_docs_add_example docs (ConstPtr nullPtr) 0 example exampleLen)
+  withView "numeric" $ \category categoryLen -> checked (c_duckdb_v2_function_docs_add_category docs category categoryLen)
 
 -- | Wrap a pointer that the test owns. The engine does not destroy it.
 borrowedOpaque :: Ptr Void -> DuckDBV2Opaque
@@ -387,7 +439,7 @@ callbackGuard failures err action =
     modifyIORef' failures (show failure :)
     info <- peek err
     void (c_duckdb_v2_error_info_set_code info DuckDBV2ErrorApi)
-    withView (show failure) $ \message -> void (c_duckdb_v2_error_info_set_text info message)
+    withView (show failure) $ \message messageLen -> void (c_duckdb_v2_error_info_set_text info message messageLen)
 
 -- | Run a statement that must fail. Use it where the header names no code for the failure.
 statementFails :: (HasCallStack) => DuckDBV2ConnectionHandle -> String -> IO ()
@@ -432,11 +484,11 @@ testScalar = do
     $ \callbackPtr ->
       withConnection $ \conn -> withFactory conn $ \factory ->
         withHandle
-          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) 0)
+          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
           c_duckdb_v2_logical_type_destroy
           $ \ty ->
             withHandle (c_duckdb_v2_scalar_function_create factory) c_duckdb_v2_scalar_function_destroy $ \function -> do
-              withView "v2_answer" $ \name -> checked (c_duckdb_v2_scalar_function_set_name function (coerce name))
+              withView "v2_answer" $ \name nameLen -> checked (c_duckdb_v2_scalar_function_set_name function name nameLen)
               signature <- output (c_duckdb_v2_scalar_function_get_signature function)
               checked (c_duckdb_v2_function_signature_set_return_type signature ty)
               checked (c_duckdb_v2_scalar_function_set_exec_callback function callbackPtr)
@@ -455,15 +507,15 @@ testTable = do
         withHandle (c_duckdb_v2_function_bind_get_arg_value info 0) c_duckdb_v2_value_destroy $ \value ->
           output (c_duckdb_v2_value_get_bigint value) >>= (@?= 3)
         withHandle
-          (c_duckdb_v2_factory_create_type_from_id contextFactory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) 0)
+          (c_duckdb_v2_factory_create_type_from_id contextFactory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
           c_duckdb_v2_logical_type_destroy
           $ \ty ->
-            withView "amount" $ \name -> checked (c_duckdb_v2_table_function_bind_add_result_column result (coerce name) ty)
+            withView "amount" $ \name nameLen -> checked (c_duckdb_v2_table_function_bind_add_result_column result name nameLen ty)
         checked (c_duckdb_v2_table_function_bind_set_cardinality result 3 (CBool 1))
       execute info _context err = callbackGuard failures err $ do
-        state <- output (c_duckdb_v2_table_function_exec_get_global_state info)
+        state <- output (c_duckdb_v2_data_source_exec_get_global_state info)
         emitted <- peek (coerce state :: Ptr Int64)
-        chunk <- output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+        chunk <- output (c_duckdb_v2_data_source_exec_get_output_chunk info)
         vector <- output (c_duckdb_v2_data_chunk_get_vector chunk 0)
         if emitted == 0
           then do
@@ -477,32 +529,33 @@ testTable = do
           state <- malloc
           poke state (0 :: Int64)
           with (DuckDBV2Opaque (coerce state) destroyPtr (DuckDBV2OpaqueEqualsFn nullFunPtr)) $ \opaque ->
-            checked (c_duckdb_v2_table_function_init_global_set_global_state info opaque)
-          checked (c_duckdb_v2_table_function_init_global_set_max_threads info 1)
+            checked (c_duckdb_v2_data_source_init_global_set_global_state info opaque)
+          checked (c_duckdb_v2_data_source_init_global_set_max_threads info 1)
     bracket
       (DuckDBV2TableFunctionBindCallbackFn <$> toFunPtr (DuckDBV2TableFunctionBindCallbackFn_Aux bind))
       (freeHaskellFunPtr . getField @"unwrap")
       $ \bindPtr ->
         bracket
-          (DuckDBV2TableFunctionInitGlobalCallbackFn <$> toFunPtr (DuckDBV2TableFunctionInitGlobalCallbackFn_Aux initialize))
+          (DuckDBV2DataSourceInitGlobalCallbackFn <$> toFunPtr (DuckDBV2DataSourceInitGlobalCallbackFn_Aux initialize))
           (freeHaskellFunPtr . getField @"unwrap")
           $ \initializePtr ->
             bracket
-              (DuckDBV2TableFunctionExecCallbackFn <$> toFunPtr (DuckDBV2TableFunctionExecCallbackFn_Aux execute))
+              (DuckDBV2DataSourceExecCallbackFn <$> toFunPtr (DuckDBV2DataSourceExecCallbackFn_Aux execute))
               (freeHaskellFunPtr . getField @"unwrap")
               $ \executePtr ->
                 withConnection $ \conn -> withFactory conn $ \factory -> do
                   withHandle
-                    (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) 0)
+                    (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
                     c_duckdb_v2_logical_type_destroy
                     $ \ty ->
                       withHandle (c_duckdb_v2_table_function_create factory) c_duckdb_v2_table_function_destroy $ \function -> do
-                        withView "v2_scan" $ \name -> checked (c_duckdb_v2_table_function_set_name function (coerce name))
+                        withView "v2_scan" $ \name nameLen -> checked (c_duckdb_v2_table_function_set_name function name nameLen)
                         signature <- output (c_duckdb_v2_table_function_get_signature function)
-                        withView "count" $ \name -> checked (c_duckdb_v2_function_signature_add_parameter signature (coerce name) ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                        withView "count" $ \name nameLen -> checked (c_duckdb_v2_function_signature_add_parameter signature name nameLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
                         checked (c_duckdb_v2_table_function_set_bind_callback function bindPtr)
-                        checked (c_duckdb_v2_table_function_set_init_global_callback function initializePtr)
-                        checked (c_duckdb_v2_table_function_set_exec_callback function executePtr)
+                        useDataSource factory (c_duckdb_v2_table_function_set_data_source function) $ \source -> do
+                          checked (c_duckdb_v2_data_source_set_init_global_callback source initializePtr)
+                          checked (c_duckdb_v2_data_source_set_exec_callback source executePtr)
                         checked (c_duckdb_v2_connection_register_table_function conn function)
                   withResult conn "SELECT amount FROM v2_scan(3)" $ \result -> readIntegers result >>= (@?= [Just 42, Just 43, Just 44])
   readIORef failures >>= (@?= [])
@@ -575,13 +628,13 @@ testAggregate = do
                     $ \finalizePtr ->
                       withConnection $ \conn -> withFactory conn $ \factory -> do
                         withHandle
-                          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) 0)
+                          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
                           c_duckdb_v2_logical_type_destroy
                           $ \ty ->
                             withHandle (c_duckdb_v2_aggregate_function_create factory) c_duckdb_v2_aggregate_function_destroy $ \function -> do
-                              withView "v2_sum" $ \name -> checked (c_duckdb_v2_aggregate_function_set_name function (coerce name))
+                              withView "v2_sum" $ \name nameLen -> checked (c_duckdb_v2_aggregate_function_set_name function name nameLen)
                               signature <- output (c_duckdb_v2_aggregate_function_get_signature function)
-                              withView "value" $ \name -> checked (c_duckdb_v2_function_signature_add_parameter signature (coerce name) ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                              withView "value" $ \name nameLen -> checked (c_duckdb_v2_function_signature_add_parameter signature name nameLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
                               checked (c_duckdb_v2_function_signature_set_return_type signature ty)
                               checked (c_duckdb_v2_aggregate_function_set_size_callback function sizePtr)
                               checked (c_duckdb_v2_aggregate_function_set_init_callback function initializePtr)
@@ -623,15 +676,15 @@ testCast = do
     $ \executePtr ->
       withConnection $ \conn -> withFactory conn $ \factory ->
         withHandle
-          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) 0)
+          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
           c_duckdb_v2_logical_type_destroy
           $ \ty ->
-            withView "v2_shifted" $ \name -> do
+            withView "v2_shifted" $ \name nameLen -> do
               withHandle (c_duckdb_v2_custom_type_create factory) c_duckdb_v2_custom_type_destroy $ \custom -> do
-                checked (c_duckdb_v2_custom_type_set_name custom (coerce name))
+                checked (c_duckdb_v2_custom_type_set_name custom name nameLen)
                 checked (c_duckdb_v2_custom_type_set_base_type custom ty)
                 checked (c_duckdb_v2_connection_register_custom_type conn custom)
-              withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty (coerce name)) c_duckdb_v2_logical_type_destroy $ \alias ->
+              withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty name nameLen) c_duckdb_v2_logical_type_destroy $ \alias ->
                 withHandle (c_duckdb_v2_cast_function_create factory) c_duckdb_v2_cast_function_destroy $ \function -> do
                   checked (c_duckdb_v2_cast_function_set_source_type function ty)
                   checked (c_duckdb_v2_cast_function_set_target_type function alias)
@@ -645,11 +698,11 @@ testCast = do
 testVectorMutation :: IO ()
 testVectorMutation = withConnection $ \conn -> withFactory conn $ \factory ->
   withHandle
-    (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) 0)
+    (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
     c_duckdb_v2_logical_type_destroy
     $ \integer ->
       withHandle
-        (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdVarchar (coerce nullPtr) (coerce nullPtr) 0)
+        (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdVarchar (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
         c_duckdb_v2_logical_type_destroy
         $ \text ->
           withArray [integer, text] $ \types ->
@@ -677,8 +730,8 @@ testVectorMutation = withConnection $ \conn -> withFactory conn $ \factory ->
               strings <- output (c_duckdb_v2_data_chunk_get_vector chunk 1)
               let values = ["", "a\0b", replicate 12 'x', replicate 13 'y', replicate 100 'z']
               checked (c_duckdb_v2_vector_set_size strings (fromIntegral (length values)))
-              forM_ (zip [0 ..] values) $ \(i, value) -> withView value $ \input ->
-                withHandle (c_duckdb_v2_value_create_varchar factory input) c_duckdb_v2_value_destroy $ \owned ->
+              forM_ (zip [0 ..] values) $ \(i, value) -> withView value $ \input inputLen ->
+                withHandle (c_duckdb_v2_value_create_varchar factory input inputLen) c_duckdb_v2_value_destroy $ \owned ->
                   checked (c_duckdb_v2_vector_set_value strings i owned)
               stringView <- output (c_duckdb_v2_vector_get_view strings)
               forM
@@ -706,23 +759,23 @@ testOptions =
   withHandle c_duckdb_v2_environment_create c_duckdb_v2_environment_destroy $ \env ->
     withHandle (c_duckdb_v2_instance_create env) c_duckdb_v2_instance_destroy $ \instanceHandle -> do
       config <- output (c_duckdb_v2_instance_get_config instanceHandle)
-      withView "threads" $ \name -> withView "2" $ \setting ->
-        checked (c_duckdb_v2_config_set_option_text config (coerce name) setting DuckDBV2SettingScopeDefault)
-      withView ":memory:" $ \path -> checked (c_duckdb_v2_instance_attach instanceHandle (coerce nullPtr) path (coerce nullPtr) (CBool 1))
+      withView "threads" $ \name nameLen -> withView "2" $ \setting settingLen ->
+        checked (c_duckdb_v2_config_set_option_text config name nameLen setting settingLen DuckDBV2SettingScopeDefault)
+      withView ":memory:" $ \path pathLen -> checked (c_duckdb_v2_instance_attach instanceHandle (coerce nullPtr) 0 path pathLen (coerce nullPtr) (CBool 1))
       withHandle (c_duckdb_v2_connection_create instanceHandle) c_duckdb_v2_connection_destroy $ \first ->
         withHandle (c_duckdb_v2_connection_create instanceHandle) c_duckdb_v2_connection_destroy $ \second -> do
           firstConfig <- output (c_duckdb_v2_connection_get_config first)
           secondConfig <- output (c_duckdb_v2_connection_get_config second)
-          withView "TimeZone" $ \name -> do
-            withView "Europe/Berlin" $ \setting -> checked (c_duckdb_v2_config_set_option_text firstConfig (coerce name) setting DuckDBV2SettingScopeGlobal)
-            withView "UTC" $ \setting -> checked (c_duckdb_v2_config_set_option_text firstConfig (coerce name) setting DuckDBV2SettingScopeSession)
+          withView "TimeZone" $ \name nameLen -> do
+            withView "Europe/Berlin" $ \setting settingLen -> checked (c_duckdb_v2_config_set_option_text firstConfig name nameLen setting settingLen DuckDBV2SettingScopeGlobal)
+            withView "UTC" $ \setting settingLen -> checked (c_duckdb_v2_config_set_option_text firstConfig name nameLen setting settingLen DuckDBV2SettingScopeSession)
             alloca $ \scope -> do
-              withHandle (\value -> c_duckdb_v2_config_get_option_value firstConfig (coerce name) value scope) c_duckdb_v2_value_destroy $ \value ->
-                output (c_duckdb_v2_value_get_varchar value) >>= readView >>= (@?= "UTC")
+              withHandle (\value -> c_duckdb_v2_config_get_option_value firstConfig name nameLen value scope) c_duckdb_v2_value_destroy $ \value ->
+                outputView (c_duckdb_v2_value_get_varchar value) >>= (@?= "UTC")
               peek scope >>= (@?= DuckDBV2SettingScopeSession)
             alloca $ \scope -> do
-              withHandle (\value -> c_duckdb_v2_config_get_option_value secondConfig (coerce name) value scope) c_duckdb_v2_value_destroy $ \value ->
-                output (c_duckdb_v2_value_get_varchar value) >>= readView >>= (@?= "Europe/Berlin")
+              withHandle (\value -> c_duckdb_v2_config_get_option_value secondConfig name nameLen value scope) c_duckdb_v2_value_destroy $ \value ->
+                outputView (c_duckdb_v2_value_get_varchar value) >>= (@?= "Europe/Berlin")
               peek scope >>= (@?= DuckDBV2SettingScopeGlobal)
             withResult first "SELECT EXTRACT(hour FROM TIMESTAMPTZ '2000-01-01 00:00:00+00')::BIGINT" $ \result -> readIntegers result >>= (@?= [Just 0])
             withResult second "SELECT EXTRACT(hour FROM TIMESTAMPTZ '2000-01-01 00:00:00+00')::BIGINT" $ \result -> readIntegers result >>= (@?= [Just 1])
@@ -790,7 +843,7 @@ testCopy = do
               $ \finalizePtr ->
                 withConnection $ \conn -> withFactory conn $ \factory -> do
                   withHandle (c_duckdb_v2_copy_function_create factory) c_duckdb_v2_copy_function_destroy $ \function -> do
-                    withView "v2_count" $ \name -> checked (c_duckdb_v2_copy_function_set_name function (coerce name))
+                    withView "v2_count" $ \name nameLen -> checked (c_duckdb_v2_copy_function_set_name function name nameLen)
                     checked (c_duckdb_v2_copy_to_set_bind_callback function bindPtr)
                     checked (c_duckdb_v2_copy_to_set_init_callback function initializePtr)
                     checked (c_duckdb_v2_copy_to_set_batch_callback function batchPtr)
@@ -823,8 +876,8 @@ testFileSystem =
         withHandle (c_duckdb_v2_file_open_options_create fileSystem) c_duckdb_v2_file_open_options_destroy $ \options -> do
           checked (c_duckdb_v2_file_open_options_set_flag options DuckDBV2FileFlagRead)
           checked (c_duckdb_v2_file_open_options_set_flag options DuckDBV2FileFlagWrite)
-          withView path $ \name ->
-            withHandle (c_duckdb_v2_file_system_open fileSystem name options) c_duckdb_v2_file_destroy $ \file ->
+          withView path $ \name nameLen ->
+            withHandle (c_duckdb_v2_file_system_open fileSystem name nameLen options) c_duckdb_v2_file_destroy $ \file ->
               withCStringLen "alpha\0omega" $ \(bytes, len) -> allocaBytes (len + 1) $ \buffer -> do
                 checked (c_duckdb_v2_file_write_at file (coerce bytes) (fromIntegral len) 0)
                 output (c_duckdb_v2_file_tell file) >>= (@?= 0)
@@ -847,8 +900,8 @@ testLogging :: IO ()
 testLogging = do
   failures <- newIORef []
   let execute info context err = callbackGuard failures err $ do
-        withView "" $ \logType -> withView "v2 callback message" $ \message ->
-          checked (c_duckdb_v2_context_log context DuckDBV2LogLevelInfo logType message)
+        withView "" $ \logType logTypeLen -> withView "v2 callback message" $ \message messageLen ->
+          checked (c_duckdb_v2_context_log context DuckDBV2LogLevelInfo logType logTypeLen message messageLen)
         vector <- output (c_duckdb_v2_scalar_function_exec_get_result info)
         raw <- output (c_duckdb_v2_vector_get_data_mutable vector)
         poke (coerce raw) (1 :: Int64)
@@ -858,11 +911,11 @@ testLogging = do
     $ \executePtr ->
       withConnection $ \conn -> withFactory conn $ \factory -> do
         withHandle
-          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) 0)
+          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
           c_duckdb_v2_logical_type_destroy
           $ \ty ->
             withHandle (c_duckdb_v2_scalar_function_create factory) c_duckdb_v2_scalar_function_destroy $ \function -> do
-              withView "v2_log" $ \name -> checked (c_duckdb_v2_scalar_function_set_name function (coerce name))
+              withView "v2_log" $ \name nameLen -> checked (c_duckdb_v2_scalar_function_set_name function name nameLen)
               signature <- output (c_duckdb_v2_scalar_function_get_signature function)
               checked (c_duckdb_v2_function_signature_set_return_type signature ty)
               checked (c_duckdb_v2_scalar_function_set_exec_callback function executePtr)
@@ -880,25 +933,25 @@ testTextSink :: IO ()
 testTextSink = do
   received <- newIORef []
   failures <- newIORef []
-  let callback text _user err = callbackGuard failures err $ do
-        rendered <- peek (coerce text) >>= readView
+  let callback text len _user err = callbackGuard failures err $ do
+        rendered <- readView (text, len)
         modifyIORef' received (rendered :)
   bracket (DuckDBV2TextSinkFn <$> toFunPtr (DuckDBV2TextSinkFn_Aux callback)) (freeHaskellFunPtr . getField @"unwrap") $ \sink -> withConnection $ \conn ->
     withStatement conn "SELECT 42::BIGINT AS answer" $ \statement -> alloca $ \result -> do
       poke result (coerce nullPtr)
-      checked (c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) 0 result)
+      checked (c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 result)
       original <- peek result
       assertBool "execution returns a live result" (original /= coerce nullPtr)
       flip finally (c_duckdb_v2_result_destroy result >>= (@?= DuckDBV2ErrorNone)) $
-        withView "" $ \nullText -> do
+        withView "" $ \nullText nullTextLen -> do
           alloca $ \err -> do
             poke err (coerce nullPtr)
             flip finally (c_duckdb_v2_error_info_destroy err >>= (@?= DuckDBV2ErrorNone)) $ do
-              code <- c_duckdb_v2_result_render_box result 0 80 20 nullText 2 0 sink (coerce nullPtr) err
+              code <- c_duckdb_v2_result_render_box result 0 80 20 nullText nullTextLen 2 0 sink (coerce nullPtr) err
               code @?= DuckDBV2ErrorInputInvalid
               peek result >>= (@?= original)
               readIORef received >>= (@?= [])
-          checked (c_duckdb_v2_result_render_box result 0 80 20 nullText 0 0 sink (coerce nullPtr))
+          checked (c_duckdb_v2_result_render_box result 0 80 20 nullText nullTextLen 0 0 sink (coerce nullPtr))
           peek result >>= (@?= coerce nullPtr)
   readIORef failures >>= (@?= [])
   rendered <- readIORef received
@@ -908,7 +961,7 @@ testTextSink = do
 testArrow :: IO ()
 testArrow = withConnection $ \conn -> withStatement conn "SELECT i::BIGINT AS amount FROM range(5) t(i)" $ \statement -> alloca $ \result -> alloca $ \streamPtr -> do
   poke result (coerce nullPtr)
-  checked (c_duckdb_v2_statement_execute_arrow conn statement (coerce nullPtr) (coerce nullPtr) 0 0 result)
+  checked (c_duckdb_v2_statement_execute_arrow conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 0 result)
   fillBytes streamPtr 0 (staticSizeOf (Proxy @ArrowArrayStream))
   checked (c_duckdb_v2_arrow_result_to_arrow_c_stream result streamPtr)
   peek result >>= (@?= coerce nullPtr)

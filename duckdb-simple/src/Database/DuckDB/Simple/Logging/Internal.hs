@@ -42,7 +42,6 @@ import Database.DuckDB.Simple.Callback (
  )
 import Database.DuckDB.Simple.Internal (Connection, Instance, withConnectionHandle, withDatabaseHandle, withInstanceHandle)
 import Database.DuckDB.Simple.Native
-import Foreign.C.ConstPtr (ConstPtr (..))
 import Foreign.C.Types (CBool)
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
@@ -122,9 +121,9 @@ registerSink factory register name write flush = do
             [ install
                 allocate
                 DuckDBV2LogSinkWriteCallbackFn
-                ( DuckDBV2LogSinkWriteCallbackFn_Aux \info _ timestamp level scope (ConstPtr kind) (ConstPtr message) err -> runCallback err do
-                    category <- peek kind >>= readText
-                    body <- peek message >>= readText
+                ( DuckDBV2LogSinkWriteCallbackFn_Aux \info _ timestamp level scope kind kindLength message messageLength err -> runCallback err do
+                    category <- readText kind kindLength
+                    body <- readText message messageLength
                     connection <- optionalId (c_duckdb_v2_log_sink_write_info_get_connection_id info)
                     transaction <- optionalId (c_duckdb_v2_log_sink_write_info_get_transaction_id info)
                     query <- optionalId (c_duckdb_v2_log_sink_write_info_get_query_id info)
@@ -144,7 +143,7 @@ registerSink factory register name write flush = do
       )
       (attachOpaque (c_duckdb_v2_log_sink_set_user_data sink))
       \installCallbacks -> do
-        withIdentifier name $ checked . c_duckdb_v2_log_sink_set_name sink
+        withText name \text textLength -> checked (c_duckdb_v2_log_sink_set_name sink text textLength)
         installCallbacks
         register sink
 
@@ -168,11 +167,11 @@ levelName = \case
 -- | Emit a connection-scoped message through its current logging configuration.
 logConnectionMessage :: Connection -> LogLevel -> Text -> Text -> IO ()
 logConnectionMessage conn level category message = withConnectionHandle conn \native ->
-  withText category \kind -> withText message \body ->
-    checked (c_duckdb_v2_connection_log native (logLevelToNative level) kind body)
+  withText category \kind kindLength -> withText message \body bodyLength ->
+    checked (c_duckdb_v2_connection_log native (logLevelToNative level) kind kindLength body bodyLength)
 
 -- | Emit a database-scoped message on an explicit instance.
 logInstanceMessage :: Instance -> LogLevel -> Text -> Text -> IO ()
 logInstanceMessage instance_ level category message = withInstanceHandle instance_ \native ->
-  withText category \kind -> withText message \body ->
-    checked (c_duckdb_v2_instance_log native (logLevelToNative level) kind body)
+  withText category \kind kindLength -> withText message \body bodyLength ->
+    checked (c_duckdb_v2_instance_log native (logLevelToNative level) kind kindLength body bodyLength)

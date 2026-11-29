@@ -22,7 +22,14 @@ import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as U
 import Database.DuckDB.Simple
 import Database.DuckDB.Simple.FromField (FieldValue (..), StructValue (..), UnionValue (..))
-import Database.DuckDB.Simple.Geometry (RawGeometry (..), fromRawGeometry, toRawGeometry)
+import Database.DuckDB.Simple.Geometry (
+  RawGeography (..),
+  RawGeometry (..),
+  fromRawGeography,
+  fromRawGeometry,
+  toRawGeography,
+  toRawGeometry,
+ )
 import Database.DuckDB.Simple.Internal (withConnectionFactory, withConnectionHandle)
 import Database.DuckDB.Simple.LogicalRep (LogicalTypeRep (..), StructField (..), UnionMemberType (..))
 import qualified Database.DuckDB.Simple.Streaming as Streaming
@@ -506,8 +513,8 @@ tests =
           (query conn "SELECT ?" (Only (nullShape "OGC:CRS84"))) >>= (@?= [Only (nullShape "OGC:CRS84")])
           (query_ conn "SELECT 42::VARIANT" :: IO [Only Variant]) >>= (@?= [Only (Variant (FieldInt32 42))])
           countQueries crsQuery >>= (@?= 0)
-          -- The log records metadata preparation and execution on the helper connection.
-          countQueries "variant_typeof" >>= (@?= 2)
+          -- A VARIANT read runs no SQL. See Note [VARIANT decoding].
+          countQueries "variant_typeof" >>= (@?= 0)
     , testCase "a custom CRS resolves at bind time and a VARIANT read runs no CRS query" $
         withLoggedInstance \inst countQueries -> withConnectionOn inst \conn -> do
           countQueries crsQuery >>= (@?= 0)
@@ -520,9 +527,162 @@ tests =
     , testCase "a recognized CRS binds in either spelling" $
         withConnection ":memory:" \conn ->
           forM_ ["ogc:crs84", "OGC:CRS84"] \crs -> (query conn "SELECT ?" (Only (nullShape crs))) >>= (@?= [Only (nullShape "OGC:CRS84")])
+    , geographyTests
     ]
   where
     crsQuery = "system.main.ST_SetCRS("
+
+-- | Check GEOGRAPHY reads, parameters, nesting, VARIANT payloads, and ranges.
+-- GEOGRAPHY uses the representation and the CRS rules of GEOMETRY.
+geographyTests :: TestTree
+geographyTests =
+  testGroup
+    "geography"
+    [ testCase "GEOGRAPHY results read with and without a CRS" $
+        withConnection ":memory:" \conn -> do
+          plain <- either assertFailure pure (toRawGeography point)
+          [(unlabelled, labelled, bytes)] <-
+            query_ conn "SELECT g, g::GEOGRAPHY('OGC:CRS84'), g FROM (SELECT 'POINT (1 2)'::GEOGRAPHY AS g)"
+              :: IO [(RawGeography, RawGeography, BS.ByteString)]
+          unlabelled @?= plain
+          labelled @?= plain{rawGeographyCRS = Just "OGC:CRS84"}
+          bytes @?= rawGeographyWKB plain
+          fromRawGeography labelled @?= Right point
+          (query_ conn "SELECT NULL::GEOGRAPHY" :: IO [Only (Maybe RawGeography)]) >>= (@?= [Only Nothing])
+    , testCase "a raw geography binds as a top-level parameter with its bytes and CRS" $
+        withConnection ":memory:" \conn -> do
+          plain <- either assertFailure pure (toRawGeography point)
+          forM_ [("GEOGRAPHY", Nothing), ("GEOGRAPHY('OGC:CRS84')", Just "OGC:CRS84")] \(geographyType, crs) -> do
+            let value = plain{rawGeographyCRS = crs}
+            (query conn "SELECT ?, typeof(?)" (value, value) :: IO [(RawGeography, Text)]) >>= (@?= [(value, geographyType)])
+            _ <- execute_ conn (Query ("CREATE OR REPLACE TABLE stored (i BIGINT, v " <> geographyType <> ")"))
+            _ <- executeMany conn "INSERT INTO stored VALUES (?, ?)" [(0 :: Int64, Just value), (1, Nothing)]
+            (query_ conn "SELECT v FROM stored ORDER BY i" :: IO [Only (Maybe RawGeography)]) >>= (@?= [Only (Just value), Only Nothing])
+    , testCase "a top-level raw geography follows the CRS casts of DuckDB" $
+        withConnection ":memory:" \conn -> do
+          plain <- either assertFailure pure (toRawGeography point)
+          let raw = plain{rawGeographyCRS = Just "OGC:CRS84"}
+              other = plain{rawGeographyCRS = Just "OGC:CRS83"}
+              store column value = do
+                _ <- execute_ conn (Query ("CREATE OR REPLACE TABLE stored (v " <> column <> ")"))
+                _ <- execute conn "INSERT INTO stored VALUES (?)" (Only value)
+                query_ conn "SELECT v FROM stored" :: IO [Only RawGeography]
+          -- A value without a CRS takes the CRS of its column.
+          store "GEOGRAPHY('OGC:CRS84')" plain >>= (@?= [Only raw])
+          -- A column without a CRS removes the CRS of the value.
+          store "GEOGRAPHY" raw >>= (@?= [Only plain])
+          -- DuckDB does not cast a GEOGRAPHY to a GEOGRAPHY with another CRS.
+          _ <- execute_ conn "CREATE OR REPLACE TABLE stored (v GEOGRAPHY('OGC:CRS84'))"
+          err <- expectSQLError (execute conn "INSERT INTO stored VALUES (?)" (Only other))
+          Text.takeWhile (/= '\n') (sqlErrorMessage err)
+            @?= "Binder Error: Cannot cast GEOGRAPHY with CRS 'OGC:CRS83' to GEOGRAPHY with different CRS 'OGC:CRS84'"
+          sqlErrorType err @?= Just ErrorQueryBinder
+    , testCase "GEOGRAPHY[] and STRUCT results bind again with their bytes and CRS" $
+        withConnection ":memory:" \conn -> do
+          plain <- either assertFailure pure (toRawGeography point)
+          forM_ [("GEOGRAPHY", Nothing), ("GEOGRAPHY('OGC:CRS84')", Just "OGC:CRS84")] \(geographyType, crs) -> do
+            let value = plain{rawGeographyCRS = crs}
+                geography = "'POINT (1 2)'::" <> geographyType
+            (query_ conn (Query ("SELECT [" <> geography <> ", NULL]")) :: IO [Only [Maybe RawGeography]])
+              >>= (@?= [Only [Just value, Nothing]])
+            [(struct, structType)] <-
+              query_ conn (Query ("SELECT v, typeof(v) FROM (SELECT {'shape': g, 'xs': [g, NULL]} AS v FROM (SELECT " <> geography <> " AS g))"))
+                :: IO [(StructValue FieldValue, Text)]
+            take 1 (elems (structValueFields struct)) @?= [StructField "shape" (FieldGeography value)]
+            structType @?= "STRUCT(shape " <> geographyType <> ", xs " <> geographyType <> "[])"
+            (query conn "SELECT ?, typeof(?)" (struct, struct)) >>= (@?= [(struct, structType)])
+    , testCase "a composite raw geography binds only with the CRS of its declared type" $
+        withConnection ":memory:" \conn -> do
+          plain <- either assertFailure pure (toRawGeography point)
+          let raw = plain{rawGeographyCRS = Just "OGC:CRS84"}
+          err <-
+            expectSQLError
+              (query conn "SELECT ?" (Only (geometryStruct (LogicalTypeGeography Nothing) (FieldGeography raw))) :: IO [Only (StructValue FieldValue)])
+          sqlErrorMessage err @?= "duckdb-simple: a GEOGRAPHY value with the CRS 'OGC:CRS84' cannot bind as a GEOGRAPHY with no CRS"
+          sqlErrorType err @?= Just ErrorInputInvalid
+          (query conn "SELECT ?" (Only (geometryStruct (LogicalTypeScalar LogicalTypeIdGeography) (FieldGeography plain))))
+            >>= (@?= [Only (geometryStruct (LogicalTypeGeography Nothing) (FieldGeography plain))])
+    , testCase "recognized, custom, and complete CRS names bind with their GEOGRAPHY CRS" $
+        withConnection ":memory:" \conn -> do
+          plain <- either assertFailure pure (toRawGeography point)
+          forM_ ["OGC:CRS84", "local' íslenska λ", localGridWKT2] \crs -> do
+            let shape = geometryStruct (LogicalTypeGeography (Just crs)) FieldNull
+                annotated = plain{rawGeographyCRS = Just crs}
+            (query conn "SELECT ?" (Only shape)) >>= (@?= [Only shape])
+            (query conn "SELECT ?" (Only annotated)) >>= (@?= [Only annotated])
+          forM_ ["", " "] \crs -> do
+            err <-
+              expectSQLError
+                (query conn "SELECT ?" (Only (geometryStruct (LogicalTypeGeography (Just crs)) FieldNull)) :: IO [Only (StructValue FieldValue)])
+            sqlErrorMessage err @?= "duckdb-simple: a GEOGRAPHY CRS must be nonblank and must not contain NUL"
+            sqlErrorType err @?= Just ErrorInputInvalid
+    , testCase "a custom GEOGRAPHY CRS resolves at bind time with ST_GeogFromWKB" $
+        withLoggedInstance \inst countQueries -> withConnectionOn inst \conn -> do
+          let value = geometryStruct (LogicalTypeGeography (Just "local grid")) FieldNull
+          (query conn "SELECT ?" (Only value)) >>= (@?= [Only value])
+          resolved <- countQueries "system.main.ST_GeogFromWKB("
+          assertBool "the custom CRS uses the fallback query" (resolved > 0)
+    , testCase "a VARIANT holds a GEOGRAPHY without its CRS" $
+        withConnection ":memory:" \conn -> do
+          plain <- either assertFailure pure (toRawGeography point)
+          let raw = plain{rawGeographyCRS = Just "OGC:CRS84"}
+              payload = Variant (FieldGeography plain)
+          -- The cast of a GEOGRAPHY with a CRS drops the CRS.
+          (query_ conn "SELECT 'POINT (1 2)'::GEOGRAPHY::VARIANT, 'POINT (1 2)'::GEOGRAPHY('OGC:CRS84')::VARIANT" :: IO [(Variant, Variant)])
+            >>= (@?= [(payload, payload)])
+          (query conn "SELECT variant_typeof(?), ?" (payload, payload) :: IO [(Text, Variant)]) >>= (@?= [("GEOGRAPHY", payload)])
+          (query_ conn "SELECT 'POINT (1 2)'::GEOGRAPHY" :: IO [Only Variant]) >>= (@?= [Only payload])
+          refused <- expectSQLError (query conn "SELECT ?" (Only (Variant (FieldGeography raw))) :: IO [Only Variant])
+          sqlErrorMessage refused
+            @?= "duckdb-simple: a VARIANT does not keep the CRS of a GEOGRAPHY, so the GEOGRAPHY value with the CRS 'OGC:CRS84' cannot bind as a VARIANT"
+          sqlErrorType refused @?= Just ErrorInputInvalid
+          labelled <- expectSQLError (query_ conn "SELECT 'POINT (1 2)'::GEOGRAPHY('OGC:CRS84') AS c" :: IO [Only Variant])
+          sqlErrorMessage labelled
+            @?= "duckdb-simple: column c has type GEOGRAPHY('OGC:CRS84') but expected Variant: a VARIANT does not hold a value of this shape; write c::VARIANT"
+    , testCase "GEOGRAPHY rejects a coordinate outside the longitude and latitude ranges" $
+        withConnection ":memory:" \conn -> do
+          cast <- expectSQLError (query_ conn "SELECT 'POINT (200 2)'::GEOGRAPHY" :: IO [Only RawGeography])
+          sqlErrorType cast @?= Just ErrorTypeConversion
+          assertBool (Text.unpack (sqlErrorMessage cast)) ("outside the canonical GEOGRAPHY ranges" `Text.isInfixOf` sqlErrorMessage cast)
+          outside <- either assertFailure pure (toRawGeography (G.PointGeometry (G.PointXY (G.XY 1 95))))
+          bound <- expectSQLError (query conn "SELECT ?" (Only outside) :: IO [Only RawGeography])
+          sqlErrorType bound @?= Just ErrorInputInvalid
+          -- The default cast of a parameter value raises an Invalid Input Error.
+          assertBool
+            (Text.unpack (sqlErrorMessage bound))
+            ("Could not convert BLOB to GEOGRAPHY: coordinates are outside the canonical ranges" `Text.isInfixOf` sqlErrorMessage bound)
+          (query_ conn "SELECT 42" :: IO [Only Int64]) >>= (@?= [Only 42])
+    , testCase "GEOGRAPHY and GEOMETRY columns do not read as each other" $
+        withConnection ":memory:" \conn -> do
+          geography <- expectSQLError (query_ conn "SELECT 'POINT (1 2)'::GEOGRAPHY('OGC:CRS84') AS c" :: IO [Only RawGeometry])
+          sqlErrorMessage geography @?= "duckdb-simple: column c has type GEOGRAPHY('OGC:CRS84') but expected RawGeometry: expected GEOMETRY"
+          shape <- expectSQLError (query_ conn "SELECT 'POINT (1 2)'::GEOGRAPHY AS c" :: IO [Only G.Geometry])
+          sqlErrorMessage shape @?= "duckdb-simple: column c has type GEOGRAPHY but expected Geometry: expected GEOMETRY"
+          geometry <- expectSQLError (query_ conn "SELECT 'POINT (1 2)'::GEOMETRY AS c" :: IO [Only RawGeography])
+          sqlErrorMessage geometry @?= "duckdb-simple: column c has type GEOMETRY but expected RawGeography: expected GEOGRAPHY"
+          -- An explicit cast converts the value, and the target type gives the CRS.
+          [(asGeometry, asGeography)] <-
+            query_ conn "SELECT g::GEOMETRY, g::GEOMETRY::GEOGRAPHY FROM (SELECT 'POINT (1 2)'::GEOGRAPHY('OGC:CRS84') AS g)"
+              :: IO [(RawGeometry, RawGeography)]
+          rawGeometryCRS asGeometry @?= Nothing
+          rawGeographyCRS asGeography @?= Nothing
+          rawGeometryWKB asGeometry @?= rawGeographyWKB asGeography
+    , testCase "logical type construction preserves the GEOGRAPHY CRS" $
+        withConnection ":memory:" \conn -> withConnectionHandle conn \native -> withConnectionFactory native \factory ->
+          forM_
+            [ (LogicalTypeGeography Nothing, LogicalTypeGeography Nothing)
+            , (LogicalTypeScalar LogicalTypeIdGeography, LogicalTypeGeography Nothing)
+            , (LogicalTypeGeography (Just "OGC:CRS84"), LogicalTypeGeography (Just "OGC:CRS84"))
+            , (LogicalTypeList (LogicalTypeGeography (Just "OGC:CRS84")), LogicalTypeList (LogicalTypeGeography (Just "OGC:CRS84")))
+            ]
+            \(logical, expected) -> bracket (logicalTypeFromRep factory logical) destroyLogicalType (logicalTypeToRep factory) >>= (@?= expected)
+    ]
+  where
+    point = G.PointGeometry (G.PointXY (G.XY 1 2))
+
+-- | Run an action that must raise an t'SQLError', and give the error.
+expectSQLError :: (Show a) => IO a -> IO SQLError
+expectSQLError action = try action >>= either pure (\value -> assertFailure ("expected an SQLError, got " <> show value))
 
 -- | Run an action on an instance that logs each query. The second argument
 -- counts the logged queries whose text contains a part. The count query binds

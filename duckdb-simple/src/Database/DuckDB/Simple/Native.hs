@@ -51,12 +51,14 @@ module Database.DuckDB.Simple.Native (
   withText,
   withTextArray,
   readText,
+  outputText,
+  withTextOutput,
+  peekText,
+  logicalTypeParameter,
   valueText,
   withBytes,
   readBytes,
-  withIdentifier,
-  withIdentifierArray,
-  readIdentifier,
+  outputBytes,
   foldIdentifier,
   quoteIdentifier,
   throwInvalidArgument,
@@ -84,14 +86,13 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
 import Data.Text.Encoding.Error (lenientDecode)
-import qualified Data.Text.Foreign as TextForeign
 import Database.DuckDB.FFI.V2
 import Foreign.C.ConstPtr (ConstPtr (..))
-import Foreign.C.Types (CUInt)
+import Foreign.C.Types (CChar, CUInt)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Marshal.Array (withArray)
 import Foreign.Marshal.Utils (fillBytes, with, withMany)
-import Foreign.Ptr (Ptr, castPtr, nullPtr)
+import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (Storable, peek, poke, sizeOf)
 
 -- | The largest size of a DuckDB ARRAY: @ArrayType::MAX_ARRAY_SIZE@ in
@@ -308,10 +309,12 @@ checked action = mask_ $ alloca $ \slot -> do
       info <- peek slot
       let readInfo getText
             | info == nullHandle = pure Nothing
-            | otherwise = alloca $ \view -> do
-                rc <- getText info view
+            | otherwise = alloca $ \view -> alloca $ \count -> do
+                rc <- getText info view count
                 if rc == DuckDBV2ErrorNone
-                  then Just . Text.decodeUtf8With lenientDecode <$> (peek view >>= readBytes)
+                  then do
+                    pointer <- peek view
+                    Just . Text.decodeUtf8With lenientDecode <$> (peek count >>= readBytes pointer)
                   else pure Nothing
       message <- fromMaybe (Text.pack (show code)) <$> readInfo c_duckdb_v2_error_info_get_text
       body <- readInfo c_duckdb_v2_error_info_get_raw_text
@@ -451,19 +454,51 @@ withDefaultCastVector factory logicalType count writeRow action =
 indices :: DuckDBIdx -> [DuckDBIdx]
 indices count = if count == 0 then [] else [0 .. count - 1]
 
--- | Lend UTF-8 text to DuckDB for the duration of the action.
-withText :: Text -> (ConstPtr DuckDBV2Str -> IO a) -> IO a
+-- | Lend UTF-8 text to DuckDB for the duration of the action, as a pointer
+-- and a byte length.
+withText :: Text -> (ConstPtr CChar -> DuckDBIdx -> IO a) -> IO a
 withText value = withBytes (Text.encodeUtf8 value)
 
--- | Lend an array of UTF-8 views to DuckDB for the duration of the action.
-withTextArray :: [Text] -> (Ptr DuckDBV2Str -> IO a) -> IO a
+-- | Lend UTF-8 texts to DuckDB for the duration of the action, as an array of
+-- pointers and an array of their byte lengths. An empty list gives two null
+-- pointers.
+withTextArray :: [Text] -> (ConstPtr (ConstPtr CChar) -> ConstPtr DuckDBIdx -> IO a) -> IO a
+withTextArray [] action = action (ConstPtr nullPtr) (ConstPtr nullPtr)
 withTextArray values action =
-  withMany withText values $ \views -> mapM (\(ConstPtr view) -> peek view) views >>= (`withArray` action)
+  withMany (\value k -> withText value (curry k)) values $ \views ->
+    withArray (map fst views) $ \pointers ->
+      withArray (map snd views) $ \lengths -> action (ConstPtr pointers) (ConstPtr lengths)
 
--- | Copy the bytes of a UTF-8 view whose memory DuckDB owns. The result stays
--- valid after DuckDB frees that memory.
-readText :: DuckDBV2Str -> IO Text
-readText view = Text.decodeUtf8 <$> readBytes view
+-- | Copy UTF-8 text whose memory DuckDB owns. The result stays valid after
+-- DuckDB frees that memory.
+readText :: ConstPtr CChar -> DuckDBIdx -> IO Text
+readText pointer count = Text.decodeUtf8 <$> readBytes pointer count
+
+-- | Copy the UTF-8 text of one checked native output: a pointer and a byte length.
+outputText :: (Ptr (ConstPtr CChar) -> Ptr DuckDBIdx -> Ptr DuckDBV2ErrorInfoHandle -> IO DuckDBV2Error) -> IO Text
+outputText action = Text.decodeUtf8 <$> outputBytes action
+
+-- | Run an action with storage for one native text output, and copy the text
+-- after the action. Use it for a call with more outputs than the text.
+withTextOutput :: (Ptr (ConstPtr CChar) -> Ptr DuckDBIdx -> IO a) -> IO (a, Text)
+withTextOutput action = alloca $ \pointer -> alloca $ \count -> do
+  poke pointer (ConstPtr nullPtr)
+  poke count 0
+  result <- action pointer count
+  text <- peekText pointer count
+  pure (result, text)
+
+-- | Copy the UTF-8 text that a native call wrote to a pointer slot and a length slot.
+peekText :: Ptr (ConstPtr CChar) -> Ptr DuckDBIdx -> IO Text
+peekText pointer count = do
+  view <- peek pointer
+  peek count >>= readText view
+
+-- | Copy the value of one parameter of a logical type, without its name. The
+-- caller owns the value.
+logicalTypeParameter :: DuckDBV2LogicalTypeHandle -> DuckDBIdx -> IO DuckDBV2ValueHandle
+logicalTypeParameter logical index = alloca $ \name -> alloca $ \count ->
+  output (c_duckdb_v2_logical_type_get_param logical index name count)
 
 -- | Copy the native text of a value.
 valueText :: DuckDBV2ValueHandle -> IO Text
@@ -474,30 +509,25 @@ valueText value = do
     _ <- output (c_duckdb_v2_value_to_string value buffer (count + 1))
     Text.decodeUtf8 <$> BS.packCStringLen (buffer, fromIntegral count)
 
--- | Lend bytes to DuckDB through a length-delimited view for the duration of the action.
-withBytes :: BS.ByteString -> (ConstPtr DuckDBV2Str -> IO a) -> IO a
-withBytes value action = BS.useAsCStringLen value $ \(ptr, count) ->
-  with (DuckDBV2Str (ConstPtr ptr) (fromIntegral count)) (action . ConstPtr)
+-- | Lend bytes to DuckDB for the duration of the action, as a pointer and a length.
+withBytes :: BS.ByteString -> (ConstPtr CChar -> DuckDBIdx -> IO a) -> IO a
+withBytes value action = BS.useAsCStringLen value $ \(pointer, count) -> action (ConstPtr pointer) (fromIntegral count)
 
--- | Copy the bytes of a view whose memory DuckDB owns, including interior NUL
--- bytes. The result stays valid after DuckDB frees that memory.
-readBytes :: DuckDBV2Str -> IO BS.ByteString
-readBytes (DuckDBV2Str (ConstPtr ptr) count)
+-- | Copy bytes whose memory DuckDB owns, including interior NUL bytes. The
+-- result stays valid after DuckDB frees that memory.
+readBytes :: ConstPtr CChar -> DuckDBIdx -> IO BS.ByteString
+readBytes (ConstPtr pointer) count
   | count == 0 = pure BS.empty
-  | otherwise = BS.packCStringLen (ptr, fromIntegral count)
+  | otherwise = BS.packCStringLen (pointer, fromIntegral count)
 
--- | Lend a UTF-8 identifier to DuckDB for the duration of the action.
-withIdentifier :: Text -> (ConstPtr DuckDBV2IdentifierT -> IO a) -> IO a
-withIdentifier value action = withText value (action . coerce)
-
--- | Lend an array of UTF-8 identifiers to DuckDB for the duration of the action.
-withIdentifierArray :: [Text] -> (Ptr DuckDBV2IdentifierT -> IO a) -> IO a
-withIdentifierArray values action = withTextArray values (action . castPtr)
-
--- | Copy the bytes of an identifier whose memory DuckDB owns. The result stays
--- valid after DuckDB frees that memory.
-readIdentifier :: DuckDBV2IdentifierT -> IO Text
-readIdentifier = readText . coerce
+-- | Copy the bytes of one checked native output: a pointer and a length.
+outputBytes :: (Ptr (ConstPtr CChar) -> Ptr DuckDBIdx -> Ptr DuckDBV2ErrorInfoHandle -> IO DuckDBV2Error) -> IO BS.ByteString
+outputBytes action = alloca $ \pointer -> alloca $ \count -> do
+  poke pointer (ConstPtr nullPtr)
+  poke count 0
+  checked (action pointer count)
+  view <- peek pointer
+  peek count >>= readBytes view
 
 -- | Fold ASCII letters to lower case, as DuckDB does for identifiers.
 foldIdentifier :: Text -> Text
@@ -520,15 +550,9 @@ Thus a value of a user cannot change the statement. These are the statements:
   column from constants. The catalog name, the schema name, and the entry name
   are parameters.
 
-- queryGeometryType in "Database.DuckDB.Simple.V2.LogicalRep": a constant
-  SELECT with a fixed WKB literal and one parameter for the CRS name.
-
-- metadataStatement in "Database.DuckDB.Simple.VariantCodec": a constant
-  SELECT. The list of VARIANT values is a parameter.
-
-- extractionStatement in "Database.DuckDB.Simple.VariantCodec": a SELECT with
-  one placeholder for each object key. The library makes the placeholders from
-  the number of keys. The list of VARIANT values and each key are parameters.
+- queryCRSType in "Database.DuckDB.Simple.V2.LogicalRep": a constant
+  SELECT with a fixed WKB literal and one parameter for the CRS name. A
+  GEOMETRY and a GEOGRAPHY type use different constant texts.
 
 - deleteFunction in "Database.DuckDB.Simple.Function": DROP FUNCTION IF EXISTS.
   This statement is the exception. DROP FUNCTION takes no parameter for the
@@ -620,8 +644,8 @@ factoryOutput connection create = withConnectionFactory connection (output . cre
 -- | Parse trusted SQL and borrow its first statement.
 withSQLStatement :: DuckDBV2ConnectionHandle -> Text -> (DuckDBV2SqlStatementHandle -> IO a) -> IO a
 withSQLStatement connection sql action =
-  TextForeign.withCString sql $ \source ->
-    bracket (output (c_duckdb_v2_parse_sql connection (ConstPtr source) 0)) (destroy c_duckdb_v2_statement_iterator_destroy) $ \iterator ->
+  withText sql $ \source sourceLength ->
+    bracket (output (c_duckdb_v2_parse_sql connection source sourceLength 0)) (destroy c_duckdb_v2_statement_iterator_destroy) $ \iterator ->
       bracket (output (c_duckdb_v2_statement_iterator_next iterator)) (destroy c_duckdb_v2_sql_statement_destroy) action
 
 -- | Borrow a factory during its native callback. Do not retain or destroy it.
@@ -787,6 +811,7 @@ data LogicalTypeId
   | LogicalTypeIdHugeInt
   | LogicalTypeIdUUID
   | LogicalTypeIdGeometry
+  | LogicalTypeIdGeography
   | LogicalTypeIdStruct
   | LogicalTypeIdList
   | LogicalTypeIdMap
@@ -836,6 +861,7 @@ logicalTypeIdToNative = \case
   LogicalTypeIdHugeInt -> DuckDBV2LogicalTypeIdHugeInt
   LogicalTypeIdUUID -> DuckDBV2LogicalTypeIdUUID
   LogicalTypeIdGeometry -> DuckDBV2LogicalTypeIdGeometry
+  LogicalTypeIdGeography -> DuckDBV2LogicalTypeIdGeography
   LogicalTypeIdStruct -> DuckDBV2LogicalTypeIdStruct
   LogicalTypeIdList -> DuckDBV2LogicalTypeIdList
   LogicalTypeIdMap -> DuckDBV2LogicalTypeIdMap
@@ -884,6 +910,7 @@ logicalTypeIdFromNative = \case
   DuckDBV2LogicalTypeIdHugeInt -> pure LogicalTypeIdHugeInt
   DuckDBV2LogicalTypeIdUUID -> pure LogicalTypeIdUUID
   DuckDBV2LogicalTypeIdGeometry -> pure LogicalTypeIdGeometry
+  DuckDBV2LogicalTypeIdGeography -> pure LogicalTypeIdGeography
   DuckDBV2LogicalTypeIdStruct -> pure LogicalTypeIdStruct
   DuckDBV2LogicalTypeIdList -> pure LogicalTypeIdList
   DuckDBV2LogicalTypeIdMap -> pure LogicalTypeIdMap
@@ -935,6 +962,7 @@ logicalTypeIdName = \case
   LogicalTypeIdHugeInt -> "HUGEINT"
   LogicalTypeIdUUID -> "UUID"
   LogicalTypeIdGeometry -> "GEOMETRY"
+  LogicalTypeIdGeography -> "GEOGRAPHY"
   LogicalTypeIdStruct -> "STRUCT"
   LogicalTypeIdList -> "LIST"
   LogicalTypeIdMap -> "MAP"

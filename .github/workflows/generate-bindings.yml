@@ -7,7 +7,31 @@ permissions:
   contents: read
 
 jobs:
+  # Every other job needs the generated bindings, so this check stops the
+  # workflow before any build. The pin can name an upstream commit before its
+  # release. Then the check fails until dev/update-duckdb.sh pins the tag and
+  # its release archives.
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Require the release of the pinned DuckDB commit
+        run: |
+          ref=$(jq -r .ref duckdb-ffi/vendor/duckdb-api.json)
+          commit=$(jq -r .commit duckdb-ffi/vendor/duckdb-api.json)
+          tagged=$(git ls-remote https://github.com/duckdb/duckdb "refs/tags/$ref^{}" "refs/tags/$ref" | sort -k2 -r | head -n 1 | cut -f1)
+          if [ "$tagged" != "$commit" ]; then
+            echo "::error::DuckDB $ref is not released at the pinned commit $commit. Run dev/update-duckdb.sh $ref after the release."
+            exit 1
+          fi
+          if ! grep -q " $ref/duckdb-shared-libs-" duckdb-ffi/native.sha256; then
+            echo "::error::duckdb-ffi/native.sha256 does not pin the $ref archives. Run dev/update-duckdb.sh $ref."
+            exit 1
+          fi
+
   generate:
+    needs: release
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:

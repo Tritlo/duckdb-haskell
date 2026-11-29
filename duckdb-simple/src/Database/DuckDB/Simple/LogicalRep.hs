@@ -35,16 +35,17 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Data.Word (Word16, Word64, Word8)
+import Data.Word (Word16, Word32, Word64)
 import Database.DuckDB.Simple.Native (LogicalTypeId (..), logicalTypeIdName)
 
 -- | A Haskell description of a DuckDB logical type tree. See
 -- Note [Type aliases] for 'LogicalTypeAlias'.
 data LogicalTypeRep
   = LogicalTypeScalar LogicalTypeId
-  | LogicalTypeDecimal !Word8 !Word8
+  | LogicalTypeDecimal !Word32 !Word32
   | LogicalTypeCollatedVarchar !Text
   | LogicalTypeGeometry !(Maybe Text)
+  | LogicalTypeGeography !(Maybe Text)
   | LogicalTypeList LogicalTypeRep
   | LogicalTypeArray LogicalTypeRep !Word64
   | LogicalTypeMap LogicalTypeRep LogicalTypeRep
@@ -149,24 +150,25 @@ mapEntryTypes parent = case aliasBase parent of
 ~~~~~~~~~~~~~~~~~~~~
 logicalTypeSQL gives the text of a type that duckdb_v2_logical_type_to_text of
 DuckDB gives, for example DECIMAL(18,3), BIGINT[], INTEGER[3],
-MAP(VARCHAR, BIGINT), ENUM('sad', 'happy'), and GEOMETRY('OGC:CRS84'). An
-alias gives its name, for example JSON. The function is pure, so an error of a
-FromField instance can name the type with no native handle, and the text costs
-nothing until an error renders.
+MAP(VARCHAR, BIGINT), ENUM('sad', 'happy'), GEOMETRY('OGC:CRS84'), and
+GEOGRAPHY('OGC:CRS84'). An alias gives its name, for example JSON. The function
+is pure, so an error of a FromField instance can name the type with no native
+handle, and the text costs nothing until an error renders.
 
 These rules follow LogicalType::ToString of DuckDB:
 
 - A scalar type has the name of its type id (logicalTypeIdName in
   "Database.DuckDB.Simple.Native"), and SQL NULL is "NULL" in double quotes. A
-  VARCHAR with a collation is VARCHAR: the text has no collation.
-- A label of an ENUM and a CRS are in single quotes, with each single quote
+  VARCHAR with a collation has the collation in single quotes, for example
+  VARCHAR('nocase').
+- A label of an ENUM, a collation, and a CRS are in single quotes, with each single quote
   doubled.
 - A field name of a STRUCT and a member name of a UNION are in double quotes,
   with each double quote doubled, when the name needs quotes. A name needs
   quotes when it has a character that is not an ASCII letter, a digit, or an
   underscore, when it starts with a digit or an underscore followed by a digit,
   or when it is a keyword of DuckDB in any case (SQLIdentifier::ToString).
-  The keywords are the 502 names from duckdb_keywords().
+  The keywords are the 506 names from duckdb_keywords().
 - An empty STRUCT or TUPLE has only its type name, with no parentheses.
 
 A test case compares the text with duckdb_v2_logical_type_to_text for one type of
@@ -180,9 +182,11 @@ logicalTypeSQL = \case
   LogicalTypeScalar LogicalTypeIdSQLNull -> "\"NULL\""
   LogicalTypeScalar ident -> logicalTypeIdName ident
   LogicalTypeDecimal width scale -> "DECIMAL(" <> number width <> "," <> number scale <> ")"
-  LogicalTypeCollatedVarchar _ -> "VARCHAR"
+  LogicalTypeCollatedVarchar collation -> "VARCHAR(" <> quoted '\'' collation <> ")"
   LogicalTypeGeometry Nothing -> "GEOMETRY"
   LogicalTypeGeometry (Just crs) -> "GEOMETRY(" <> quoted '\'' crs <> ")"
+  LogicalTypeGeography Nothing -> "GEOGRAPHY"
+  LogicalTypeGeography (Just crs) -> "GEOGRAPHY(" <> quoted '\'' crs <> ")"
   LogicalTypeList element -> logicalTypeSQL element <> "[]"
   LogicalTypeArray element size -> logicalTypeSQL element <> "[" <> number size <> "]"
   LogicalTypeMap key value -> "MAP(" <> logicalTypeSQL key <> ", " <> logicalTypeSQL value <> ")"
@@ -216,13 +220,13 @@ duckDBKeywords :: Set Text
 duckDBKeywords =
   Set.fromList . Text.words $
     "abort absolute access action add admin after aggregate all also alter always analyse analyze and anti any \
-    \ approx array as asc asof assertion assignment asymmetric at attach attribute authorization backward before \
+    \ approx array as asc asof assertion assignment asymmetric at attach attribute authorization auto backward before \
     \ begin between bigint binary bit boolean both by cache call called cascade cascaded case cast catalog centuries \
     \ century chain char character characteristics check checkpoint class close cluster coalesce collate collation \
     \ column columns comment comments commit committed compression concurrently configuration conflict connect \
     \ connection constraint constraints content continue conversion copy cost create cross csv cube current cursor \
     \ cycle data database day days deallocate dec decade decades decimal declare default defaults deferrable \
-    \ deferred definer delete delimiter delimiters depends desc describe destroy detach dictionary disable discard \
+    \ deferred definer defines delete delimiter delimiters depends desc describe destroy detach dictionary disable discard \
     \ disconnect distance distinct do document domain double drop each else enable encoding encrypted end enum error \
     \ escape event exact except exclude excluding exclusive execute exists explain export export_state extension \
     \ extensions external extract false family fetch filter first float following for force foreign forward freeze \
@@ -231,7 +235,7 @@ duckDBKeywords =
     \ including increment index indexes inherit inherits initially inline inner inout input insensitive insert \
     \ install instead int integer intersect interval into invoker is isnull isolation join json key label lambda \
     \ language large last lateral leading leakproof left level like limit listen load local location lock locked \
-    \ logged macro map mapping match matched materialized maxvalue merge method microsecond microseconds millennia \
+    \ logged macro map mapping match match_recognize matched materialized maxvalue merge method microsecond microseconds millennia \
     \ millennium millisecond milliseconds minute minutes minvalue mode month months move name names national natural \
     \ nchar nearest new next no none not nothing notify notnull nowait null nullif nulls numeric object of off \
     \ offset oids old on only operator option options or order ordinality others out outer over overlaps overlay \
@@ -243,7 +247,7 @@ duckDBKeywords =
     \ revoke right role rollback rollup row rows rule sample savepoint schema schemas scope scroll search second \
     \ seconds secret secure security select semi sequence sequences serializable server session set setof sets share \
     \ show similar similarity simple skip smallint snapshot some sorted source sql stable standalone start statement \
-    \ statistics stdin stdout storage stored strict strip struct subscription substring summarize symmetric sysid \
+    \ statistics stdin stdout storage stored strict strip struct subscription subset substring summarize symmetric sysid \
     \ system table tables tablesample tablespace target temp template temporary text then ties time timestamp to \
     \ trailing transaction transform treat trigger trim true truncate trusted try_cast tuple type types unbounded \
     \ uncommitted unencrypted union unique unknown unlisten unlogged unpack unpivot until update use user using \

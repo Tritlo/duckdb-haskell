@@ -105,8 +105,7 @@ openCloseCycle = do
   values <- query conn "SELECT ?" (Only (Variant (FieldInt64 42)))
   unless (values == [Only (Variant (FieldInt64 42))]) (fail "wrong VARIANT payload")
   -- The reader of a VARIANT value fails while it reads the chunk. See
-  -- breakVariantReads. The result and connection must still be destroyed.
-  breakVariantReads conn
+  -- rejectedQuery. The result and connection must still be destroyed.
   rejected <- try (query_ conn rejectedQuery) :: IO (Either SomeException [Only FieldValue])
   case rejected of
     Left _ -> pure ()
@@ -151,7 +150,7 @@ checkDroppedHandles = do
         weak <- mkWeakIORef token (pure ())
         conn <- open ":memory:"
         createFunction conn "dropped_token" (readIORef token)
-        -- Decoding a VARIANT opens the helper that the finalizer must release.
+        -- Decode a VARIANT before the drop.
         values <- query conn "SELECT ?" (Only (Variant (FieldInt64 42)))
         unless (values == [Only (Variant (FieldInt64 42))]) (fail "wrong VARIANT payload before the drop")
         replicateM_ before performMajorGC
@@ -227,9 +226,10 @@ checkNewTypes batches =
 -- | Check native results and database handles across connection lifetimes.
 checkOpenClose :: IO ()
 checkOpenClose = do
-  -- The first cycle also does the one-time initialization, which must not
-  -- count as growth.
-  openCloseCycle
+  -- The first cycles do the one-time initialization, and the native allocator
+  -- reaches its high-water mark in them. That growth stops after a few
+  -- cycles, so it must not count as a leak.
+  replicateM_ 4 openCloseCycle
   before <- readUsage
   case before of
     Nothing -> putStrLn "duckdb-simple leak check: /proc/self/status is unavailable; skipped."
@@ -244,13 +244,16 @@ checkOpenClose = do
 checkLongLived :: Int -> IO ()
 checkLongLived batches =
   withConnectionWithConfig ":memory:" [("threads", "1")] \conn -> do
-    breakVariantReads conn
     withStatement conn "SELECT ?::BIGINT FROM range(10000)" \stmt -> do
       let cycleQuery = do
             rows <- query_ conn "SELECT sum(i)::BIGINT FROM range(10000) t(i)"
             unless (rows == [Only (49995000 :: Int64)]) (fail "wrong query result")
             expectFailure
-              (query_ conn "SELECT {'xs': [i, i + 1, i + 2, i + 3], 'bad': 42::BIGINT::VARIANT} FROM range(10000) t(i)" :: IO [Only FieldValue])
+              ( query_
+                  conn
+                  "SELECT {'xs': [i, i + 1, i + 2, i + 3], 'bad': CASE WHEN i = 5000 THEN (repeat('[', 130) || '7' || repeat(']', 130))::JSON::VARIANT ELSE i::VARIANT END} FROM range(10000) t(i)"
+                  :: IO [Only FieldValue]
+              )
             expectFailure (query_ conn "SELECT CAST('bad' AS BIGINT)" :: IO [Only Int64])
             bind stmt [toField (42 :: Int64)]
             nextRow stmt >>= \row -> unless (row == Just (Only (42 :: Int64))) (fail "wrong cursor result")
@@ -277,7 +280,6 @@ checkLongLived batches =
 checkDecodeFailure :: IO ()
 checkDecodeFailure =
   withConnectionWithConfig ":memory:" [("threads", "1")] \conn -> do
-    breakVariantReads conn
     let rejected = expectFailure (query_ conn rejectedQuery :: IO [Only FieldValue])
     rejected
     performMajorGC
@@ -351,19 +353,12 @@ checkCallbacks batches =
       after <- readUsage
       reportOptional ("open connection, " <> show (n * 100) <> " callback cycles") before after
 
--- | Make VARIANT metadata preparation and object extraction fail. A prepared
--- metadata plan can survive a lower expression depth. 'rejectedQuery' uses an
--- unusual key, so its extraction query still binds on each execution and fails
--- at depth 3. Set the caller's SESSION depth first, so its control statements
--- can still bind after the GLOBAL depth changes.
-breakVariantReads :: Connection -> IO ()
-breakVariantReads conn = do
-  void (execute_ conn "SET SESSION max_expression_depth = 1000")
-  void (execute_ conn "SET GLOBAL max_expression_depth = 3")
-
--- | A query whose result fails in the VARIANT reader after 'breakVariantReads'.
+-- | A query whose result fails in the VARIANT reader. DuckDB 2.1 converts a
+-- VARIANT of at most 127 nested levels below its root, so the reader rejects
+-- the deeper value of one row in the middle of the result.
 rejectedQuery :: Query
-rejectedQuery = "SELECT {'xs': [i, i + 1, i + 2, i + 3], 'bad': json_object('', i)::VARIANT} FROM range(100000) t(i)"
+rejectedQuery =
+  "SELECT {'xs': [i, i + 1, i + 2, i + 3], 'bad': CASE WHEN i = 50000 THEN (repeat('[', 130) || '7' || repeat(']', 130))::JSON::VARIANT ELSE i::VARIANT END} FROM range(100000) t(i)"
 
 -- | Require an error without retaining the exception or its native resources.
 expectFailure :: IO a -> IO ()

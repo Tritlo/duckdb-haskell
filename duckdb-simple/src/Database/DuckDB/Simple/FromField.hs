@@ -20,6 +20,7 @@ module Database.DuckDB.Simple.FromField (
   Field (..),
   FieldValue (..),
   RawGeometry (..),
+  RawGeography (..),
   StructField (..),
   StructValue (..),
   TupleValue (..),
@@ -74,7 +75,7 @@ import Data.Time.LocalTime (
 import qualified Data.UUID as UUID
 import Data.Word (Word16, Word32, Word64, Word8)
 import Database.DuckDB.Simple.Conversion (Conversion, conversionErrorWith)
-import Database.DuckDB.Simple.Geometry (RawGeometry (..), fromRawGeometry)
+import Database.DuckDB.Simple.Geometry (RawGeography (..), RawGeometry (..), fromRawGeometry)
 import Database.DuckDB.Simple.LogicalRep (
   LogicalTypeId (..),
   LogicalTypeRep (..),
@@ -100,7 +101,9 @@ import Numeric.Natural (Natural)
 -- 'FieldGeometry' contains raw WKB and CRS metadata. A STRUCT, TUPLE, or UNION
 -- parameter binds it as a GEOMETRY with the same CRS. A VARIANT parameter
 -- binds it only when it has no CRS. A top-level t'RawGeometry' parameter binds
--- as a GEOMETRY with its own CRS. See Note [Raw GEOMETRY parameters] in
+-- as a GEOMETRY with its own CRS. 'FieldGeography' contains the raw WKB and CRS
+-- metadata of a GEOGRAPHY value. It binds as 'FieldGeometry' binds, but as a
+-- GEOGRAPHY. See Note [Raw GEOMETRY parameters] in
 -- "Database.DuckDB.Simple.ToField".
 data FieldValue
   = FieldNull
@@ -119,6 +122,7 @@ data FieldValue
   | FieldBool Bool
   | FieldBlob BS.ByteString
   | FieldGeometry RawGeometry
+  | FieldGeography RawGeography
   | FieldDate Date
   | FieldTime TimeOfDay
   | FieldTimestamp LocalTimestamp
@@ -145,8 +149,8 @@ data FieldValue
 -- list, or a typed row cannot hold it, because it has no @DuckDBColumnType@
 -- instance: one column type cannot give the width and scale of each value.
 data DecimalValue = DecimalValue
-  { decimalWidth :: Word8
-  , decimalScale :: Word8
+  { decimalWidth :: Word32
+  , decimalScale :: Word32
   , decimalInteger :: Integer
   }
   deriving (Eq, Show)
@@ -500,11 +504,11 @@ read type metadata only when the final conversion fails. These pairs are:
   "Database.DuckDB.Simple.Variant"): a FieldArray, a FieldTuple, a FieldStruct
   that is not in the form of a VARIANT object (a field of a type other than
   VARIANT, or keys out of ascending order), a FieldEnum, a FieldMap, a
-  FieldUnion, or a GEOMETRY with a CRS, at any depth. The cast to VARIANT gives
-  another value. Write c::VARIANT. A VARIANT column decodes only to values of
-  the VARIANT shape. A JSON type at any depth raises Incompatible, because
-  DuckDB parses its text when it casts to VARIANT. Write c::VARIANT for the
-  parsed value. For a type that contains TYPE, the cast only accepts SQL NULL.
+  FieldUnion, or a GEOMETRY or GEOGRAPHY with a CRS, at any depth. The cast to
+  VARIANT gives another value. Write c::VARIANT. A VARIANT column decodes only
+  to values of the VARIANT shape. A JSON type at any depth raises Incompatible,
+  because DuckDB parses its text when it casts to VARIANT. Write c::VARIANT for
+  the parsed value. For a type that contains TYPE, the cast only accepts SQL NULL.
   The bind side
   (variantPayloadType in "Database.DuckDB.Simple.ToField") accepts more: it
   binds a FieldArray and a FieldTuple as a VARIANT list, and the fields of each
@@ -539,6 +543,15 @@ instance FromField RawGeometry where
       FieldGeometry value -> pure value
       FieldNull -> returnError UnexpectedNull f ""
       _ -> returnError Incompatible f "expected GEOMETRY"
+
+-- | Reads GEOGRAPHY, with its CRS. It does not read GEOMETRY. Decode the shape
+-- with 'Database.DuckDB.Simple.Geometry.fromRawGeography'.
+instance FromField RawGeography where
+  fromField f@Field{fieldValue} =
+    case fieldValue of
+      FieldGeography value -> pure value
+      FieldNull -> returnError UnexpectedNull f ""
+      _ -> returnError Incompatible f "expected GEOGRAPHY"
 
 -- | Reads GEOMETRY. The shape has no CRS metadata. Use t'RawGeometry' to retain
 -- the CRS.
@@ -871,14 +884,15 @@ instance FromField Text where
 instance FromField String where
   fromField field = Text.unpack <$> fromField field
 
--- | Reads BLOB, the WKB bytes of a GEOMETRY, and the data bytes of a BIT, as the
--- casts to BLOB give them. It does not read VARCHAR. See
+-- | Reads BLOB, the WKB bytes of a GEOMETRY or a GEOGRAPHY, and the data bytes of
+-- a BIT, as the casts to BLOB give them. It does not read VARCHAR. See
 -- Note [Reads of another SQL type].
 instance FromField BS.ByteString where
   fromField f@Field{fieldValue} =
     case fieldValue of
       FieldBlob bs -> pure bs
       FieldGeometry RawGeometry{rawGeometryWKB} -> pure rawGeometryWKB
+      FieldGeography RawGeography{rawGeographyWKB} -> pure rawGeographyWKB
       FieldBit (BitString _ bits) -> pure bits
       FieldNull -> returnError UnexpectedNull f ""
       _ -> returnError Incompatible f ""
@@ -1201,6 +1215,7 @@ fieldValueTypeName = \case
   FieldBool{} -> scalar LogicalTypeIdBoolean
   FieldBlob{} -> scalar LogicalTypeIdBlob
   FieldGeometry RawGeometry{rawGeometryCRS} -> logicalTypeSQL (LogicalTypeGeometry rawGeometryCRS)
+  FieldGeography RawGeography{rawGeographyCRS} -> logicalTypeSQL (LogicalTypeGeography rawGeographyCRS)
   FieldDate{} -> scalar LogicalTypeIdDate
   FieldTime{} -> scalar LogicalTypeIdTime
   FieldTimestamp{} -> scalar LogicalTypeIdTimestamp

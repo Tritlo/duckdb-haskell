@@ -104,11 +104,13 @@ module Database.DuckDB.Simple (
   LogicalTypeId (..),
   createFunction,
   createFunctionWithState,
+  createCollation,
   deleteFunction,
 
   -- * User-defined table functions
   TypedRow,
   createTableFunction,
+  createTableInOutFunction,
 
   -- * User-defined aggregate functions
   Aggregate (..),
@@ -142,9 +144,11 @@ import Database.DuckDB.Simple.Function (
   Function (..),
   TypedRow,
   createAggregate,
+  createCollation,
   createFunction,
   createFunctionWithState,
   createTableFunction,
+  createTableInOutFunction,
   deleteFunction,
  )
 import Database.DuckDB.Simple.Internal
@@ -162,8 +166,6 @@ import Database.DuckDB.Simple.ToField (
  )
 import Database.DuckDB.Simple.ToRow (ToRow (..))
 import Database.DuckDB.Simple.Types (FormatError (..), Null (..), Only (..), (:.) (..))
-import Foreign.Marshal.Alloc (alloca)
-import Foreign.Storable (peek)
 
 -- | Run an action with a shared native environment.
 withEnvironment :: (Environment -> IO a) -> IO a
@@ -185,24 +187,24 @@ attachCatalog instance_ path alias settings makeDefault = withInstanceHandle ins
   when (any (\(key, value) -> Text.any (== '\0') key || Text.any (== '\0') value) settings) $
     throwInvalidArgument (Text.pack "attach option contains NUL")
   bracket (output (c_duckdb_v2_attach_options_create raw)) (destroy c_duckdb_v2_attach_options_destroy) \options -> do
-    forM_ settings \(key, value) -> withIdentifier key \name -> withText value \text ->
-      checked (c_duckdb_v2_attach_options_set options name text)
-    withText (Text.pack path) \file -> withIdentifier alias \name ->
-      checked (c_duckdb_v2_instance_attach raw name file options (if makeDefault then 1 else 0))
+    forM_ settings \(key, value) -> withText key \name nameLength -> withText value \text textLength ->
+      checked (c_duckdb_v2_attach_options_set options name nameLength text textLength)
+    withText (Text.pack path) \file fileLength -> withText alias \name nameLength ->
+      checked (c_duckdb_v2_instance_attach raw name nameLength file fileLength options (if makeDefault then 1 else 0))
 
 -- | Detach a catalog from an instance.
 detachDatabase :: Instance -> Text -> IO ()
 detachDatabase instance_ alias = withInstanceHandle instance_ \raw -> do
   when (Text.any (== '\0') alias) $
     throwInvalidArgument (Text.pack "database alias contains NUL")
-  withIdentifier alias \name -> checked (c_duckdb_v2_instance_detach raw name)
+  withText alias \name nameLength -> checked (c_duckdb_v2_instance_detach raw name nameLength)
 
 -- | Select the default catalog for new connections to an instance.
 setDefaultDatabase :: Instance -> Text -> IO ()
 setDefaultDatabase instance_ alias = withInstanceHandle instance_ \raw -> do
   when (Text.any (== '\0') alias) $
     throwInvalidArgument (Text.pack "database alias contains NUL")
-  withIdentifier alias \name -> checked (c_duckdb_v2_instance_set_default raw name)
+  withText alias \name nameLength -> checked (c_duckdb_v2_instance_set_default raw name nameLength)
 
 -- | Open a connection to a shared instance.
 connect :: Instance -> IO Connection
@@ -222,8 +224,8 @@ connectWithOptions instance_ options@ConnectionOptions{connectionConfig} = mask_
     withConnectionHandle conn \raw -> do
       config <- output (c_duckdb_v2_connection_get_config raw)
       forM_ connectionConfig \(key, value) ->
-        withIdentifier key \name -> withText value \text ->
-          checked (c_duckdb_v2_config_set_option_text config name text DuckDBV2SettingScopeDefault)
+        withText key \name nameLength -> withText value \text textLength ->
+          checked (c_duckdb_v2_config_set_option_text config name nameLength text textLength DuckDBV2SettingScopeDefault)
     pure conn
 
 -- | Run an action with a connection to a shared instance.
@@ -442,9 +444,8 @@ columnName stmt columnIndex
   | otherwise = do
       total <- columnCount stmt
       when (columnIndex >= total) $ columnIndexError stmt columnIndex (Just total)
-      withStatementSchemas stmt \schema _ -> alloca \name -> do
-        _ <- output (c_duckdb_v2_schema_get_field schema (fromIntegral columnIndex) name)
-        peek name >>= readIdentifier
+      withStatementSchemas stmt \schema _ ->
+        snd <$> withTextOutput \name nameLength -> output (c_duckdb_v2_schema_get_field schema (fromIntegral columnIndex) name nameLength)
 
 -- | Execute a prepared statement and return the number of affected rows.
 --   Resets any active result stream before running and raises an @SQLError@

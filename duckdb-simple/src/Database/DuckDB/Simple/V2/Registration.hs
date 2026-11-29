@@ -89,6 +89,8 @@ module Database.DuckDB.Simple.V2.Registration (
   aggregateCallbacks,
   TableCallbacks (..),
   tableCallbacks,
+  OperatorCallbacks (..),
+  operatorCallbacks,
   registerScalarFunction,
   registerScalarFunctionWith,
   registerScalarFunctionWithStats,
@@ -99,6 +101,8 @@ module Database.DuckDB.Simple.V2.Registration (
   registerTableFunction,
   registerTableFunctionWith,
   registerTableFunctionWithStats,
+  registerTableInOutFunction,
+  registerTableInOutFunctionWith,
   registerCast,
   registerCastWith,
   registerCustomType,
@@ -118,8 +122,7 @@ module Database.DuckDB.Simple.V2.Registration (
   nullHandle,
   withText,
   readText,
-  withIdentifier,
-  readIdentifier,
+  outputText,
 ) where
 
 import Control.Exception (bracket, throwIO)
@@ -146,6 +149,8 @@ import Database.DuckDB.Simple.Callback (
   transferCallbackState,
   withCallbackResources,
   withCallbackResourcesFinally,
+  withDataSource,
+  withOperator,
   withRegistrationFactory,
   withTarget,
  )
@@ -240,28 +245,63 @@ aggregateCallbacks size initialize update combine finalize =
 -- | All table callbacks and the projection-pushdown setting.
 -- The claim-batch callback is part of the pinned unstable V2 API.
 --
--- A filter pushdown callback must not accept a BETWEEN predicate. DuckDB 2.0
--- merges two range comparisons on one column into one BETWEEN node, and the C API
--- has no call that reads whether a bound is inclusive
+-- A filter pushdown callback must not accept a BETWEEN node. For
+-- @c BETWEEN 201 AND 203@, DuckDB 2.1 calls the callback two times: first with
+-- an AND of @c >= 201@ and @c <= 203@, then with the BETWEEN node. The C API
+-- has no call that reads whether a bound of a BETWEEN node is inclusive
 -- (<https://github.com/duckdb/duckdb/issues/25391 DuckDB issue 25391>). DuckDB
 -- removes an accepted predicate from the query, so the scan returns wrong rows.
 data TableCallbacks = TableCallbacks
   { tableBindCallback :: BindCallback DuckDBV2TableFunctionBindInfoHandle
-  , tableInitGlobalCallback :: Maybe (ContextCallback DuckDBV2TableFunctionInitGlobalInfoHandle)
-  , tableInitLocalCallback :: Maybe (ContextCallback DuckDBV2TableFunctionInitLocalInfoHandle)
-  , tableExecCallback :: ContextCallback DuckDBV2TableFunctionExecInfoHandle
-  , tableProgressCallback :: Maybe (ContextCallback DuckDBV2TableFunctionProgressInfoHandle)
+  , tableInitGlobalCallback :: Maybe (ContextCallback DuckDBV2DataSourceInitGlobalInfoHandle)
+  , tableInitLocalCallback :: Maybe (ContextCallback DuckDBV2DataSourceInitLocalInfoHandle)
+  , tableExecCallback :: ContextCallback DuckDBV2DataSourceExecInfoHandle
+  , tableProgressCallback :: Maybe (ContextCallback DuckDBV2DataSourceProgressInfoHandle)
   , tableFilterPushdownCallback :: Maybe (ContextCallback DuckDBV2TableFunctionFilterPushdownInfoHandle)
-  , tablePartitionDataCallback :: Maybe (ContextCallback DuckDBV2TableFunctionPartitionDataInfoHandle)
+  , tablePartitionDataCallback :: Maybe (ContextCallback DuckDBV2DataSourcePartitionDataInfoHandle)
   , tablePartitioningCallback :: Maybe (ContextCallback DuckDBV2TableFunctionPartitioningInfoHandle)
-  , tableClaimBatchCallback :: Maybe (ContextCallback DuckDBV2TableFunctionClaimBatchInfoHandle)
+  , tableClaimBatchCallback :: Maybe (ContextCallback DuckDBV2DataSourceClaimBatchInfoHandle)
   , tableGetBindInfoCallback :: Maybe (ContextCallback DuckDBV2TableFunctionGetBindInfoInfoHandle)
+  , tableToStringCallback :: Maybe (DuckDBV2TableFunctionToStringInfoHandle -> IO ())
+  -- ^ Report the key-value pairs that a query plan shows for the scan, for
+  -- example in EXPLAIN. DuckDB can call it concurrently with the same bind data.
+  , tableMetricsCallback :: Maybe (ContextCallback DuckDBV2DataSourceMetricsInfoHandle)
+  -- ^ Report the operator metrics of the scan when DuckDB collects them, for
+  -- example with profiling.
   , tableProjectionPushdown :: Bool
   }
 
 -- | Use bind and exec callbacks. Disable optional callbacks and projection pushdown.
-tableCallbacks :: BindCallback DuckDBV2TableFunctionBindInfoHandle -> ContextCallback DuckDBV2TableFunctionExecInfoHandle -> TableCallbacks
-tableCallbacks bind execute = TableCallbacks bind Nothing Nothing execute Nothing Nothing Nothing Nothing Nothing Nothing False
+tableCallbacks :: BindCallback DuckDBV2TableFunctionBindInfoHandle -> ContextCallback DuckDBV2DataSourceExecInfoHandle -> TableCallbacks
+tableCallbacks bind execute = TableCallbacks bind Nothing Nothing execute Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
+
+-- | The callbacks of a table in-out function. An operator gives the rows of the
+-- function from an input, chunk by chunk. 'operatorInput' tells what the input
+-- is: the positional arguments of each call, or the rows of a table argument,
+-- as in @f((SELECT * FROM t))@. The bind callback declares the result columns,
+-- and it can read the input columns with
+-- @c_duckdb_v2_table_function_bind_get_input_column_count@ and the functions
+-- next to it. The execute callback writes the rows for one input chunk into the
+-- output chunk. It reports with @c_duckdb_v2_operator_execute_set_result@ when
+-- the output chunk is full before the input chunk is done. The finalize
+-- callback writes the rows that the operator held back. DuckDB rejects a
+-- finalize callback for an input of arguments.
+data OperatorCallbacks = OperatorCallbacks
+  { operatorInput :: DuckDBV2TableOperatorInput
+  , operatorBindCallback :: BindCallback DuckDBV2TableFunctionBindInfoHandle
+  , operatorInitGlobalCallback :: Maybe (ContextCallback DuckDBV2OperatorInitGlobalInfoHandle)
+  , operatorInitLocalCallback :: Maybe (ContextCallback DuckDBV2OperatorInitLocalInfoHandle)
+  , operatorExecuteCallback :: ContextCallback DuckDBV2OperatorExecuteInfoHandle
+  , operatorFinalizeCallback :: Maybe (ContextCallback DuckDBV2OperatorFinalizeInfoHandle)
+  }
+
+-- | Use an input, a bind callback, and an execute callback. Set no optional callback.
+operatorCallbacks
+  :: DuckDBV2TableOperatorInput
+  -> BindCallback DuckDBV2TableFunctionBindInfoHandle
+  -> ContextCallback DuckDBV2OperatorExecuteInfoHandle
+  -> OperatorCallbacks
+operatorCallbacks input bind execute = OperatorCallbacks input bind Nothing Nothing execute Nothing
 
 -- | Register an advanced scalar function on the connection's database.
 -- Set an ANY return type only when the resolve-types callback supplies a concrete type.
@@ -299,7 +339,7 @@ registerScalarFunction connection name signature properties callbacks = do
     registerScalarFunctionWith
       (ConnectionTarget connection)
       ( \function -> do
-          withIdentifier name $ checked . c_duckdb_v2_scalar_function_set_name function
+          withText name \text textLength -> checked (c_duckdb_v2_scalar_function_set_name function text textLength)
           output (c_duckdb_v2_scalar_function_get_signature function) >>= configureFunctionSignature factory signature
           forM_ properties $ \(key, value) -> checked (c_duckdb_v2_scalar_function_set_property function key value)
       )
@@ -334,7 +374,7 @@ the index of the column in the declared schema.
 -- >     R.registerScalarFunctionWith
 -- >       target
 -- >       ( \function -> do
--- >           R.withIdentifier "managed_target_default" (R.checked . c_duckdb_v2_scalar_function_set_name function)
+-- >           R.withText "managed_target_default" (\text textLength -> R.checked (c_duckdb_v2_scalar_function_set_name function text textLength))
 -- >           signature <- R.output (c_duckdb_v2_scalar_function_get_signature function)
 -- >           R.configureFunctionSignature
 -- >             factory
@@ -480,7 +520,7 @@ registerAggregateFunction connection name signature properties callbacks = do
     registerAggregateFunctionWith
       (ConnectionTarget connection)
       ( \function -> do
-          withIdentifier name $ checked . c_duckdb_v2_aggregate_function_set_name function
+          withText name \text textLength -> checked (c_duckdb_v2_aggregate_function_set_name function text textLength)
           output (c_duckdb_v2_aggregate_function_get_signature function) >>= configureFunctionSignature factory signature
           forM_ properties $ \(key, value) -> checked (c_duckdb_v2_aggregate_function_set_property function key value)
       )
@@ -608,15 +648,15 @@ registerAggregateFunctionWithOptionalStats target cleanup configure stats callba
 -- >       R.setCallbackState (c_duckdb_v2_function_bind_set_bind_data input) (amount :: Int64)
 -- >       factory <- R.output (c_duckdb_v2_context_get_factory context)
 -- >       R.withTypeDeclaration factory bigint \dtype ->
--- >         R.withIdentifier "amount" \name -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name dtype)
+-- >         R.withText "amount" \name nameLength -> R.checked (c_duckdb_v2_table_function_bind_add_result_column result name nameLength dtype)
 -- >     initialize info _ = do
--- >       amount <- R.getCallbackState (c_duckdb_v2_table_function_init_global_get_bind_data info)
+-- >       amount <- R.getCallbackState (c_duckdb_v2_data_source_init_global_get_bind_data info)
 -- >       state <- newIORef (Just (amount :: Int64))
--- >       R.setCallbackState (c_duckdb_v2_table_function_init_global_set_global_state info) state
+-- >       R.setCallbackState (c_duckdb_v2_data_source_init_global_set_global_state info) state
 -- >     execute info _ = do
--- >       state <- R.getCallbackState (c_duckdb_v2_table_function_exec_get_global_state info) :: IO (IORef (Maybe Int64))
+-- >       state <- R.getCallbackState (c_duckdb_v2_data_source_exec_get_global_state info) :: IO (IORef (Maybe Int64))
 -- >       amount <- atomicModifyIORef' state (\value -> (Nothing, value))
--- >       chunk <- R.output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+-- >       chunk <- R.output (c_duckdb_v2_data_source_exec_get_output_chunk info)
 -- >       vector <- R.output (c_duckdb_v2_data_chunk_get_vector chunk 0)
 -- >       writeIntegers vector (maybe [] (\count -> [42 .. 41 + count]) amount)
 -- >
@@ -632,7 +672,7 @@ registerTableFunction connection name parameters callbacks = do
     registerTableFunctionWith
       (ConnectionTarget connection)
       ( \function -> do
-          withIdentifier name $ checked . c_duckdb_v2_table_function_set_name function
+          withText name \text textLength -> checked (c_duckdb_v2_table_function_set_name function text textLength)
           output (c_duckdb_v2_table_function_get_signature function) >>= configureFunctionSignature factory (FunctionSignature parameters Nothing)
       )
       callbacks
@@ -668,7 +708,7 @@ registerTableFunctionWithOptionalStats target configure stats callbacks =
     c_duckdb_v2_table_function_destroy
     c_duckdb_v2_connection_register_table_function
     c_duckdb_v2_extension_register_table_function
-    \function register ->
+    \function register -> withDataSource target \source ->
       withCallbackResources
         (checkTargetThreads target)
         ( \allocate ->
@@ -681,26 +721,26 @@ registerTableFunctionWithOptionalStats target configure stats callbacks =
               , installOptional (tableInitGlobalCallback callbacks) $ \callback ->
                   install
                     allocate
-                    DuckDBV2TableFunctionInitGlobalCallbackFn
-                    (DuckDBV2TableFunctionInitGlobalCallbackFn_Aux (guardContext callback))
-                    (c_duckdb_v2_table_function_set_init_global_callback function)
+                    DuckDBV2DataSourceInitGlobalCallbackFn
+                    (DuckDBV2DataSourceInitGlobalCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_data_source_set_init_global_callback source)
               , installOptional (tableInitLocalCallback callbacks) $ \callback ->
                   install
                     allocate
-                    DuckDBV2TableFunctionInitLocalCallbackFn
-                    (DuckDBV2TableFunctionInitLocalCallbackFn_Aux (guardContext callback))
-                    (c_duckdb_v2_table_function_set_init_local_callback function)
+                    DuckDBV2DataSourceInitLocalCallbackFn
+                    (DuckDBV2DataSourceInitLocalCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_data_source_set_init_local_callback source)
               , install
                   allocate
-                  DuckDBV2TableFunctionExecCallbackFn
-                  (DuckDBV2TableFunctionExecCallbackFn_Aux (guardContext (tableExecCallback callbacks)))
-                  (c_duckdb_v2_table_function_set_exec_callback function)
+                  DuckDBV2DataSourceExecCallbackFn
+                  (DuckDBV2DataSourceExecCallbackFn_Aux (guardContext (tableExecCallback callbacks)))
+                  (c_duckdb_v2_data_source_set_exec_callback source)
               , installOptional (tableProgressCallback callbacks) $ \callback ->
                   install
                     allocate
-                    DuckDBV2TableFunctionProgressCallbackFn
-                    (DuckDBV2TableFunctionProgressCallbackFn_Aux (guardContext callback))
-                    (c_duckdb_v2_table_function_set_progress_callback function)
+                    DuckDBV2DataSourceProgressCallbackFn
+                    (DuckDBV2DataSourceProgressCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_data_source_set_progress_callback source)
               , installOptional (tableFilterPushdownCallback callbacks) $ \callback ->
                   install
                     allocate
@@ -710,9 +750,9 @@ registerTableFunctionWithOptionalStats target configure stats callbacks =
               , installOptional (tablePartitionDataCallback callbacks) $ \callback ->
                   install
                     allocate
-                    DuckDBV2TableFunctionPartitionDataCallbackFn
-                    (DuckDBV2TableFunctionPartitionDataCallbackFn_Aux (guardContext callback))
-                    (c_duckdb_v2_table_function_set_partition_data_callback function)
+                    DuckDBV2DataSourcePartitionDataCallbackFn
+                    (DuckDBV2DataSourcePartitionDataCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_data_source_set_partition_data_callback source)
               , installOptional (tablePartitioningCallback callbacks) $ \callback ->
                   install
                     allocate
@@ -722,15 +762,27 @@ registerTableFunctionWithOptionalStats target configure stats callbacks =
               , installOptional (tableClaimBatchCallback callbacks) $ \callback ->
                   install
                     allocate
-                    DuckDBV2TableFunctionClaimBatchCallbackFn
-                    (DuckDBV2TableFunctionClaimBatchCallbackFn_Aux (guardContext callback))
-                    (c_duckdb_v2_table_function_set_claim_batch_callback function)
+                    DuckDBV2DataSourceClaimBatchCallbackFn
+                    (DuckDBV2DataSourceClaimBatchCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_data_source_set_claim_batch_callback source)
               , installOptional (tableGetBindInfoCallback callbacks) $ \callback ->
                   install
                     allocate
                     DuckDBV2TableFunctionGetBindInfoCallbackFn
                     (DuckDBV2TableFunctionGetBindInfoCallbackFn_Aux (guardContext callback))
                     (c_duckdb_v2_table_function_set_get_bind_info_callback function)
+              , installOptional (tableToStringCallback callbacks) $ \callback ->
+                  install
+                    allocate
+                    DuckDBV2TableFunctionToStringCallbackFn
+                    (DuckDBV2TableFunctionToStringCallbackFn_Aux \info err -> runCallback err (callback info))
+                    (c_duckdb_v2_table_function_set_to_string_callback function)
+              , installOptional (tableMetricsCallback callbacks) $ \callback ->
+                  install
+                    allocate
+                    DuckDBV2DataSourceMetricsCallbackFn
+                    (DuckDBV2DataSourceMetricsCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_data_source_set_metrics_callback source)
               , installOptional stats $ \callback ->
                   install
                     allocate
@@ -744,6 +796,75 @@ registerTableFunctionWithOptionalStats target configure stats callbacks =
           checked (c_duckdb_v2_table_function_set_projection_pushdown function (if tableProjectionPushdown callbacks then 1 else 0))
           configure function
           installCallbacks
+          checked (c_duckdb_v2_table_function_set_data_source function source)
+          register
+
+-- | Register a table in-out function. For an input of a table, the parameters
+-- can be named parameters only: DuckDB adds the table as the positional
+-- parameter.
+registerTableInOutFunction :: Connection -> Text -> [FunctionParameter] -> OperatorCallbacks -> IO ()
+registerTableInOutFunction connection name parameters callbacks = do
+  validateName name
+  withConnectionHandle connection \native -> withConnectionFactory native \factory ->
+    registerTableInOutFunctionWith
+      (ConnectionTarget connection)
+      ( \function -> do
+          withText name \text textLength -> checked (c_duckdb_v2_table_function_set_name function text textLength)
+          output (c_duckdb_v2_table_function_get_signature function) >>= configureFunctionSignature factory (FunctionSignature parameters Nothing)
+      )
+      callbacks
+
+-- | Configure and register a table in-out function on a connection or
+-- extension. The configuration action borrows the builder. Do not set callbacks
+-- or user data.
+registerTableInOutFunctionWith :: RegistrationTarget -> (DuckDBV2TableFunctionHandle -> IO ()) -> OperatorCallbacks -> IO ()
+registerTableInOutFunctionWith target configure callbacks =
+  withTarget
+    target
+    c_duckdb_v2_table_function_create
+    c_duckdb_v2_table_function_destroy
+    c_duckdb_v2_connection_register_table_function
+    c_duckdb_v2_extension_register_table_function
+    \function register -> withOperator target \operator ->
+      withCallbackResources
+        (checkTargetThreads target)
+        ( \allocate ->
+            installAll
+              [ install
+                  allocate
+                  DuckDBV2TableFunctionBindCallbackFn
+                  (DuckDBV2TableFunctionBindCallbackFn_Aux (guardBind (operatorBindCallback callbacks)))
+                  (c_duckdb_v2_table_function_set_bind_callback function)
+              , installOptional (operatorInitGlobalCallback callbacks) $ \callback ->
+                  install
+                    allocate
+                    DuckDBV2OperatorInitGlobalCallbackFn
+                    (DuckDBV2OperatorInitGlobalCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_operator_set_init_global_callback operator)
+              , installOptional (operatorInitLocalCallback callbacks) $ \callback ->
+                  install
+                    allocate
+                    DuckDBV2OperatorInitLocalCallbackFn
+                    (DuckDBV2OperatorInitLocalCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_operator_set_init_local_callback operator)
+              , install
+                  allocate
+                  DuckDBV2OperatorExecuteCallbackFn
+                  (DuckDBV2OperatorExecuteCallbackFn_Aux (guardContext (operatorExecuteCallback callbacks)))
+                  (c_duckdb_v2_operator_set_execute_callback operator)
+              , installOptional (operatorFinalizeCallback callbacks) $ \callback ->
+                  install
+                    allocate
+                    DuckDBV2OperatorFinalizeCallbackFn
+                    (DuckDBV2OperatorFinalizeCallbackFn_Aux (guardContext callback))
+                    (c_duckdb_v2_operator_set_finalize_callback operator)
+              ]
+        )
+        (attachOpaque (c_duckdb_v2_table_function_set_user_data function))
+        \installCallbacks -> do
+          configure function
+          installCallbacks
+          checked (c_duckdb_v2_table_function_set_operator function operator (operatorInput callbacks))
           register
 
 -- | Register a cast. Nothing keeps the native explicit-cast cost.
@@ -916,7 +1037,7 @@ registerCustomTypeOn target name baseType = do
   validateName name
   withRegistrationFactory target \factory ->
     registerCustomTypeWith target \custom -> do
-      withIdentifier name $ checked . c_duckdb_v2_custom_type_set_name custom
+      withText name \text textLength -> checked (c_duckdb_v2_custom_type_set_name custom text textLength)
       withTypeDeclaration factory baseType $ checked . c_duckdb_v2_custom_type_set_base_type custom
 
 -- | Configure and register a custom type on a connection or extension.
@@ -992,7 +1113,7 @@ setCallbackState setter = transferCallbackState (attachOpaque setter) . toDyn
 -- Pass the corresponding native pointer getter. A missing state or a state of
 -- another type raises an error.
 --
--- > amount <- R.getCallbackState (c_duckdb_v2_table_function_init_global_get_bind_data info) :: IO Int64
+-- > amount <- R.getCallbackState (c_duckdb_v2_data_source_init_global_get_bind_data info) :: IO Int64
 getCallbackState :: forall a. (Typeable a) => (Ptr (Ptr Void) -> Ptr DuckDBV2ErrorInfoHandle -> IO DuckDBV2Error) -> IO a
 getCallbackState getter = do
   stored <- readCallbackState getter
@@ -1021,7 +1142,7 @@ withTypeDeclaration factory declaration = bracket acquire destroyLogicalType
   where
     acquire = case declaration of
       StructuredType rep -> logicalTypeFromRep factory rep
-      TypeExpression sql -> withText sql (output . c_duckdb_v2_factory_create_type_from_text factory)
+      TypeExpression sql -> withText sql (\text textLength -> output (c_duckdb_v2_factory_create_type_from_text factory text textLength))
 
 -- | Add parameters and an optional return type to a borrowed native signature.
 -- Types and defaults use the borrowed factory. The factory can come from a
@@ -1033,12 +1154,12 @@ withTypeDeclaration factory declaration = bracket acquire destroyLogicalType
 configureFunctionSignature :: DuckDBV2FactoryHandle -> FunctionSignature -> DuckDBV2FunctionSignatureHandle -> IO ()
 configureFunctionSignature factory FunctionSignature{signatureParameters, signatureReturnType} signature = do
   forM_ signatureParameters $ \FunctionParameter{parameterName, parameterType, parameterDefault, parameterKind} ->
-    withIdentifier parameterName $ \name ->
+    withText parameterName $ \name nameLength ->
       withTypeDeclaration factory parameterType $ \dtype ->
         case parameterDefault of
-          Nothing -> checked (c_duckdb_v2_function_signature_add_parameter signature name dtype nullHandle parameterKind)
+          Nothing -> checked (c_duckdb_v2_function_signature_add_parameter signature name nameLength dtype nullHandle parameterKind)
           Just (DefaultValue make) -> bracket (make factory) destroyValue $ \native ->
-            checked (c_duckdb_v2_function_signature_add_parameter signature name dtype native parameterKind)
+            checked (c_duckdb_v2_function_signature_add_parameter signature name nameLength dtype native parameterKind)
   forM_ signatureReturnType $ \dtype ->
     withTypeDeclaration factory dtype $ checked . c_duckdb_v2_function_signature_set_return_type signature
 

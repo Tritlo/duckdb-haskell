@@ -38,12 +38,12 @@ testInstanceFileSystem =
         withHandle (c_duckdb_v2_file_open_options_create fileSystem) c_duckdb_v2_file_open_options_destroy $ \options -> do
           checked (c_duckdb_v2_file_open_options_set_flag options DuckDBV2FileFlagRead)
           -- The options copy each value, so the test destroys the value at once. The test sets the same name twice.
-          forM_ [1, 2] $ \hint -> withView "v2_unknown_hint" $ \name ->
+          forM_ [1, 2] $ \hint -> withView "v2_unknown_hint" $ \name nameLen ->
             withHandle (c_duckdb_v2_value_create_bigint factory hint) c_duckdb_v2_value_destroy $ \value ->
-              checked (c_duckdb_v2_file_open_options_set_value options name value)
+              checked (c_duckdb_v2_file_open_options_set_value options name nameLen value)
           -- A file system ignores a value that it does not recognise.
-          withView path $ \name ->
-            withHandle (c_duckdb_v2_file_system_open fileSystem name options) c_duckdb_v2_file_destroy $ \file -> do
+          withView path $ \name nameLen ->
+            withHandle (c_duckdb_v2_file_system_open fileSystem name nameLen options) c_duckdb_v2_file_destroy $ \file -> do
               output (c_duckdb_v2_file_size file) >>= (@?= fromIntegral (length contents))
               allocaBytes (length contents) $ \buffer -> do
                 checked (c_duckdb_v2_file_read_at file buffer (fromIntegral (length contents)) 0)
@@ -71,9 +71,9 @@ testFileFailures =
         let withOptions flags action = withHandle (c_duckdb_v2_file_open_options_create fileSystem) c_duckdb_v2_file_open_options_destroy $ \options -> do
               forM_ flags $ \flag -> checked (c_duckdb_v2_file_open_options_set_flag options flag)
               action options
-            open name options = withView name $ \view -> alloca $ \out -> do
+            open name options = withView name $ \view viewLen -> alloca $ \out -> do
               poke out (coerce nullPtr)
-              code <- c_duckdb_v2_file_system_open fileSystem view options out nullPtr
+              code <- c_duckdb_v2_file_system_open fileSystem view viewLen options out nullPtr
               c_duckdb_v2_file_destroy out >>= (@?= DuckDBV2ErrorNone)
               pure code
         withOptions [] $ \options -> do
@@ -88,8 +88,8 @@ testFileFailures =
           open path options >>= failed
           let created = path <> ".created"
           (open created options >>= (@?= DuckDBV2ErrorNone)) `finally` withCString created removeTestFile
-        withOptions [DuckDBV2FileFlagRead] $ \options -> withView path $ \name ->
-          withHandle (c_duckdb_v2_file_system_open fileSystem name options) c_duckdb_v2_file_destroy $ \file ->
+        withOptions [DuckDBV2FileFlagRead] $ \options -> withView path $ \name nameLen ->
+          withHandle (c_duckdb_v2_file_system_open fileSystem name nameLen options) c_duckdb_v2_file_destroy $ \file ->
             allocaBytes (length contents + 1) $ \buffer -> do
               checked (c_duckdb_v2_file_read_at file buffer (fromIntegral (length contents)) 0)
               c_duckdb_v2_file_read_at file buffer (fromIntegral (length contents + 1)) 0 nullPtr >>= failed

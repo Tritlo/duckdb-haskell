@@ -13,7 +13,7 @@ import Foreign.Ptr (nullPtr)
 import Foreign.Storable (Storable (..))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
-import V2Test (checked, output, readView, withConnection, withFactory, withHandle, withType, withView)
+import V2Test (checked, output, outputView, withConnection, withFactory, withHandle, withType, withView)
 
 tests :: TestTree
 tests =
@@ -67,7 +67,7 @@ testChunkCopy = withConnection $ \conn -> withFactory conn $ \factory ->
         strings <- vectorAt source 1
         checked (c_duckdb_v2_vector_set_size strings 3)
         forM_ (zip [0 ..] ["a", "long enough to be stored outside the inline buffer", "c"]) $ \(row, string) ->
-          withView string $ \view -> withHandle (c_duckdb_v2_value_create_varchar factory view) c_duckdb_v2_value_destroy $ \value ->
+          withView string $ \view viewLen -> withHandle (c_duckdb_v2_value_create_varchar factory view viewLen) c_duckdb_v2_value_destroy $ \value ->
             checked (c_duckdb_v2_vector_set_value strings row value)
         checked (c_duckdb_v2_data_chunk_copy factory source copySlot)
         vectorType constant >>= (@?= DuckDBV2VectorTypeConstant)
@@ -84,7 +84,7 @@ testChunkCopy = withConnection $ \conn -> withFactory conn $ \factory ->
             withHandle
               (c_duckdb_v2_vector_get_value strings row)
               c_duckdb_v2_value_destroy
-              (\value -> output (c_duckdb_v2_value_get_varchar value) >>= readView)
+              (\value -> outputView (c_duckdb_v2_value_get_varchar value))
         )
         >>= (@?= ["a", "long enough to be stored outside the inline buffer", "c"])
 
@@ -189,7 +189,7 @@ testChunkRejection :: IO ()
 testChunkRejection = withConnection $ \conn -> withFactory conn $ \factory ->
   withType factory "BIGINT" $ \integer -> withType factory "VARCHAR" $ \text -> do
     withHandle
-      (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdAny (coerce nullPtr) (coerce nullPtr) 0)
+      (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdAny (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
       c_duckdb_v2_logical_type_destroy
       $ \anyType ->
         withArray [anyType] $ \types -> alloca $ \out -> do
@@ -212,7 +212,7 @@ testChunkRejection = withConnection $ \conn -> withFactory conn $ \factory ->
         code <- c_duckdb_v2_vector_get_value vector 3 out nullPtr
         c_duckdb_v2_value_destroy out >>= (@?= DuckDBV2ErrorNone)
         failed code
-      let write row setting = withView setting $ \view -> withHandle (c_duckdb_v2_value_create_varchar factory view) c_duckdb_v2_value_destroy $ \value ->
+      let write row setting = withView setting $ \view viewLen -> withHandle (c_duckdb_v2_value_create_varchar factory view viewLen) c_duckdb_v2_value_destroy $ \value ->
             c_duckdb_v2_vector_set_value vector row value nullPtr
       write 2 "30" >>= (@?= DuckDBV2ErrorNone)
       write 3 "30" >>= failed
@@ -221,7 +221,7 @@ testChunkRejection = withConnection $ \conn -> withFactory conn $ \factory ->
       -- A constant vector takes a value of its own type only, and it is not row-addressable.
       withHandle (c_duckdb_v2_value_create_bigint factory 7) c_duckdb_v2_value_destroy $ \value ->
         checked (c_duckdb_v2_vector_make_constant vector value 3)
-      withView "7" $ \view -> withHandle (c_duckdb_v2_value_create_varchar factory view) c_duckdb_v2_value_destroy $ \value ->
+      withView "7" $ \view viewLen -> withHandle (c_duckdb_v2_value_create_varchar factory view viewLen) c_duckdb_v2_value_destroy $ \value ->
         c_duckdb_v2_vector_make_constant vector value 3 nullPtr >>= (@?= DuckDBV2ErrorInputInvalid)
       write 0 "30" >>= failed
       readBigints vector >>= (@?= [7, 7, 7])

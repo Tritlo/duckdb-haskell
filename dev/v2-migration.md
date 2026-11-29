@@ -44,20 +44,16 @@ absent.
 
 ## Design notes
 
-The pinned V2 API has no structural VARIANT accessor. The decoder uses batched
-SQL type metadata and native casts. A native cast to a STRUCT with VARIANT
-fields extracts the fields of the objects that have the same keys. The STRUCT
-cast path excludes empty keys, keys with NUL bytes, and keys equal after ASCII
-case folding. For those objects, an extraction query binds the exact keys.
-The decoder does not cast objects to MAP values. Object keys use DuckDB's
-native lexicographic order. Arrays retain element order. Native factories
-construct VARIANT types directly.
+The decoder reads each VARIANT value with `duckdb_v2_value_variant_to_value`.
+It gives each object the form of a VARIANT object, with VARIANT fields. Object
+keys use DuckDB's native lexicographic order, and exact empty and NUL keys.
+Arrays retain element order. Native factories construct VARIANT types
+directly. See Note [VARIANT decoding] in `Database.DuckDB.Simple.Materialize`.
 
-Each scalar or aggregate registration opens its own private helper instance
-on demand and reuses it across calls. Each VARIANT vector uses a separate
-connection and decoder state. DuckDB releases the helper when it releases the
-last reference to the callbacks. See Note [Function argument readers] in
-`Database.DuckDB.Simple.Typed`.
+In a loadable extension, each scalar or aggregate registration opens its own
+private helper instance on demand and reuses it across calls. DuckDB releases
+the helper when it releases the last reference to the callbacks. See
+Note [Function argument readers] in `Database.DuckDB.Simple.Typed`.
 
 GEOMETRY has no committed vector layout. The reader casts each GEOMETRY vector
 to BLOB with the factory of the instance, which has only the built-in casts,
@@ -73,8 +69,7 @@ with `ST_SetCRS` on a helper connection when the parameter needs it. This
 includes nested types, typed NULLs, empty collections, and inactive UNION
 members. There is no permanent cache of custom CRS types or connection option
 for a CRS list. Blank labels and labels with NUL fail at parameter use.
-Helper queries for CRS types and VARIANT do not interrupt the caller's active
-stream. The backend does not read private payload layouts or convert handles
+Helper queries for CRS types do not interrupt the caller's active stream. The backend does not read private payload layouts or convert handles
 between the retained and V2 APIs.
 
 `Database.DuckDB.Simple.Streaming` provides V2 row and Arrow streaming. The

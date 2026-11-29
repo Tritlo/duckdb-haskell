@@ -23,5 +23,5 @@ import Database.DuckDB.Simple.Native
 -- > V2Logging.logMessage context Logging.LogLevelWarning "HaskellContext" "from a callback"
 logMessage :: DuckDBV2ContextHandle -> LogLevel -> Text -> Text -> IO ()
 logMessage context level category message =
-  withText category \kind -> withText message \body ->
-    checked (c_duckdb_v2_context_log context (logLevelToNative level) kind body)
+  withText category \kind kindLength -> withText message \body bodyLength ->
+    checked (c_duckdb_v2_context_log context (logLevelToNative level) kind kindLength body bodyLength)

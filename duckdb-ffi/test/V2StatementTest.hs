@@ -18,11 +18,13 @@ import V2Test (
   checked,
   consume,
   output,
+  outputView,
   readIntegers,
   readView,
   withConnection,
   withFactory,
   withHandle,
+  withNames,
   withResult,
   withStatement,
   withView,
@@ -43,7 +45,7 @@ testStatementType = withConnection $ \conn -> do
   let types sql = withStatement conn sql $ \statement -> do
         parsed <- output (c_duckdb_v2_sql_statement_get_type statement)
         executed <-
-          withHandle (c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) 0) c_duckdb_v2_result_destroy $ \result -> do
+          withHandle (c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0) c_duckdb_v2_result_destroy $ \result -> do
             statementType <- output (c_duckdb_v2_result_get_statement_type result)
             consume result
             pure statementType
@@ -62,14 +64,14 @@ testRawText :: IO ()
 testRawText = withConnection $ \conn -> withStatement conn "SELECT absent_column" $ \statement -> alloca $ \result -> alloca $ \err -> do
   poke result (coerce nullPtr)
   poke err (coerce nullPtr)
-  code <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) 0 result err
+  code <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 result err
   flip finally (c_duckdb_v2_error_info_destroy err >>= (@?= DuckDBV2ErrorNone)) $ do
     code @?= DuckDBV2ErrorQueryBinder
     info <- peek err
     assertBool "failure has an owned error handle" (info /= coerce nullPtr)
-    let readText getter = alloca $ \out -> do
-          getter info out >>= (@?= DuckDBV2ErrorNone)
-          peek out >>= readView
+    let readText getter = alloca $ \out -> alloca $ \outLen -> do
+          getter info out outLen >>= (@?= DuckDBV2ErrorNone)
+          (,) <$> peek out <*> peek outLen >>= readView
     text <- readText c_duckdb_v2_error_info_get_text
     raw <- readText c_duckdb_v2_error_info_get_raw_text
     assertBool "the raw text keeps the diagnostic" ("absent_column" `isInfixOf` raw)
@@ -77,18 +79,17 @@ testRawText = withConnection $ \conn -> withStatement conn "SELECT absent_column
     let prefix = take (length text - length raw) text
     assertBool ("the prefix has the form <Type> Error: " <> prefix) (length prefix > length " Error: " && " Error: " `isSuffixOf` prefix)
     -- An empty text set through the API leaves an error without text, and without a raw body.
-    withView "" $ \empty -> c_duckdb_v2_error_info_set_text info empty >>= (@?= DuckDBV2ErrorNone)
+    withView "" $ \empty emptyLen -> c_duckdb_v2_error_info_set_text info empty emptyLen >>= (@?= DuckDBV2ErrorNone)
     readText c_duckdb_v2_error_info_get_text >>= (@?= "")
-    alloca $ \out -> do
-      c_duckdb_v2_error_info_get_raw_text info out >>= (@?= DuckDBV2ErrorNone)
-      DuckDBV2Str ptr len <- peek out
-      (ptr, len) @?= (ConstPtr nullPtr, 0)
+    alloca $ \out -> alloca $ \outLen -> do
+      c_duckdb_v2_error_info_get_raw_text info out outLen >>= (@?= DuckDBV2ErrorNone)
+      (,) <$> peek out <*> peek outLen >>= (@?= (ConstPtr nullPtr, 0))
 
 testMetric :: IO ()
 testMetric = withConnection $ \conn -> do
   config <- output (c_duckdb_v2_connection_get_config conn)
-  withView "enable_profiling" $ \name -> withView "no_output" $ \setting ->
-    checked (c_duckdb_v2_config_set_option_text config (coerce name) setting DuckDBV2SettingScopeDefault)
+  withView "enable_profiling" $ \name nameLen -> withView "no_output" $ \setting settingLen ->
+    checked (c_duckdb_v2_config_set_option_text config name nameLen setting settingLen DuckDBV2SettingScopeDefault)
   checked (c_duckdb_v2_connection_enable_profiling conn (CBool 1))
   -- A live result is a running query, so the connection has no snapshot to give.
   withResult conn "SELECT sum(i) FROM range(1000) t(i)" $ \_ -> alloca $ \out -> do
@@ -103,21 +104,21 @@ testMetric = withConnection $ \conn -> do
     assertBool "profiling gives the root node metrics" (count > 0)
     let asDouble value = output (c_duckdb_v2_value_get_double value)
     forM_ [0 .. count - 1] $ \index -> do
-      name <- output (c_duckdb_v2_query_metrics_node_get_metric_name root index) >>= readView
+      name <- outputView (c_duckdb_v2_query_metrics_node_get_metric_name root index)
       byIndex <- withHandle (c_duckdb_v2_query_metrics_node_get_metric_value root index) c_duckdb_v2_value_destroy asDouble
-      withView name $ \view -> alloca $ \present ->
-        withHandle (\value -> c_duckdb_v2_query_metrics_node_get_metric root view value present) c_duckdb_v2_value_destroy $ \value -> do
+      withView name $ \view viewLen -> alloca $ \present ->
+        withHandle (\value -> c_duckdb_v2_query_metrics_node_get_metric root view viewLen value present) c_duckdb_v2_value_destroy $ \value -> do
           peek present >>= (@?= CBool 1)
           asDouble value >>= (@?= byIndex)
-    alloca $ \name -> c_duckdb_v2_query_metrics_node_get_metric_name root count name nullPtr >>= (@?= DuckDBV2ErrorInputOutOfRange)
+    alloca $ \name -> alloca $ \nameLen -> c_duckdb_v2_query_metrics_node_get_metric_name root count name nameLen nullPtr >>= (@?= DuckDBV2ErrorInputOutOfRange)
     alloca $ \value -> do
       poke value (coerce nullPtr)
       code <- c_duckdb_v2_query_metrics_node_get_metric_value root count value nullPtr
       c_duckdb_v2_value_destroy value >>= (@?= DuckDBV2ErrorNone)
       code @?= DuckDBV2ErrorInputOutOfRange
-    withView "v2.no_such_metric" $ \view -> alloca $ \present -> alloca $ \value -> do
+    withView "v2.no_such_metric" $ \view viewLen -> alloca $ \present -> alloca $ \value -> do
       poke value (coerce nullPtr)
-      checked (c_duckdb_v2_query_metrics_node_get_metric root view value present)
+      checked (c_duckdb_v2_query_metrics_node_get_metric root view viewLen value present)
       peek present >>= (@?= CBool 0)
       peek value >>= (@?= coerce nullPtr)
 
@@ -128,8 +129,8 @@ executeWith conn factory sql name count = withStatement conn sql $ \statement ->
   withHandle (c_duckdb_v2_value_create_bigint factory 7) c_duckdb_v2_value_destroy $ \value -> withArray [value] $ \values -> alloca $ \result -> do
     poke result (coerce nullPtr)
     flip finally (c_duckdb_v2_result_destroy result) $ do
-      let execute keys = c_duckdb_v2_statement_execute conn statement keys (ConstPtr values) (fromIntegral count) result nullPtr
-      code <- maybe (execute (coerce nullPtr)) (\text -> withView text (execute . coerce)) name
+      let execute keys lens = c_duckdb_v2_statement_execute conn statement keys lens (ConstPtr values) (fromIntegral count) result nullPtr
+      code <- maybe (execute (coerce nullPtr) (coerce nullPtr)) (\text -> withNames [text] execute) name
       rows <- if code == DuckDBV2ErrorNone then peek result >>= readIntegers else pure []
       pure (code, rows)
 
@@ -151,7 +152,7 @@ testParameterRejection = withConnection $ \conn -> withFactory conn $ \factory -
       c_duckdb_v2_result_get_schema result schema nullPtr >>= (@?= DuckDBV2ErrorInputMetadataDeferred)
       peek schema >>= (@?= coerce nullPtr)
     readIntegers result >>= (@?= [Just 2])
-    withHandle (c_duckdb_v2_result_get_schema result) c_duckdb_v2_schema_destroy $ \schema -> alloca $ \name -> do
+    withHandle (c_duckdb_v2_result_get_schema result) c_duckdb_v2_schema_destroy $ \schema -> alloca $ \name -> alloca $ \nameLen -> do
       output (c_duckdb_v2_schema_get_count schema) >>= (@?= 1)
-      _ <- output (c_duckdb_v2_schema_get_field schema 0 name)
-      alloca $ \ty -> c_duckdb_v2_schema_get_field schema 1 name ty nullPtr >>= (@?= DuckDBV2ErrorInputInvalid)
+      _ <- output (c_duckdb_v2_schema_get_field schema 0 name nameLen)
+      alloca $ \ty -> c_duckdb_v2_schema_get_field schema 1 name nameLen ty nullPtr >>= (@?= DuckDBV2ErrorInputInvalid)

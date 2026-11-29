@@ -71,7 +71,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
-      DUCKDB_TEST_VERSION: 2.0.1
+      DUCKDB_TEST_VERSION: 2.1.0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -97,12 +97,12 @@ jobs:
         run: shasum -a 256 --check generated.sha256
       - name: Fetch the verified native release
         if: ${{ !matrix.download }}
-        run: bash dev/fetch-duckdb.sh "$RUNNER_TEMP/duckdb-2.0"
+        run: bash dev/fetch-duckdb.sh "$RUNNER_TEMP/duckdb-2.1"
       - name: Configure the supplied native library
         if: ${{ !matrix.download }}
         run: |
           printf 'package duckdb-ffi\n  flags: +systemlib\n  extra-lib-dirs: %s\n' \
-            "$RUNNER_TEMP/duckdb-2.0/native" > cabal.project.local
+            "$RUNNER_TEMP/duckdb-2.1/native" > cabal.project.local
       # Setup.hs downloads into this directory. The space checks path quoting.
       - name: Configure the native download directory
         if: ${{ matrix.download }}
@@ -142,9 +142,9 @@ jobs:
         run: |
           project_root="$PWD"
           extension_build="$RUNNER_TEMP/duckdb-haskell-extension"
-          native="$RUNNER_TEMP/duckdb-2.0/native"
+          native="$RUNNER_TEMP/duckdb-2.1/native"
           # These rows install the library with Setup.hs. Fetch the CLI here.
-          bash dev/fetch-duckdb.sh "$RUNNER_TEMP/duckdb-2.0"
+          bash dev/fetch-duckdb.sh "$RUNNER_TEMP/duckdb-2.1"
           cd dev/extensions
           cabal build --project-file=cabal.project --builddir="$extension_build" \
             --with-compiler=ghc --disable-documentation -j2 \

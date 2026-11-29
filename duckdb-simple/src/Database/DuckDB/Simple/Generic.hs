@@ -854,6 +854,7 @@ instance (Generic a, GToField (Rep a)) => DuckDBColumnType (ViaDuckDB a) where
       LogicalTypeDecimal{} -> Text.pack "DECIMAL"
       LogicalTypeEnum{} -> Text.pack "ENUM"
       LogicalTypeGeometry{} -> Text.pack "GEOMETRY"
+      LogicalTypeGeography{} -> Text.pack "GEOGRAPHY"
       LogicalTypeCollatedVarchar{} -> Text.pack "VARCHAR"
       LogicalTypeAlias name _ -> name
 

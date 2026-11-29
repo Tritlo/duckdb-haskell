@@ -39,8 +39,8 @@ data Tokenization = Tokenization
 tokenize :: Connection -> Text -> IO Tokenization
 tokenize conn sql = withConnectionHandle conn \handle ->
   let bytes = Text.encodeUtf8 sql
-  in  withBytes bytes \source ->
-        bracket (output (c_duckdb_v2_tokenize_sql handle source)) (destroy c_duckdb_v2_token_iterator_destroy) \iterator -> do
+  in  withBytes bytes \source sourceLength ->
+        bracket (output (c_duckdb_v2_tokenize_sql handle source sourceLength)) (destroy c_duckdb_v2_token_iterator_destroy) \iterator -> do
           tokens <- alloca \kind -> alloca \start -> alloca \count ->
             let collect acc = do
                   checked (c_duckdb_v2_token_iterator_next iterator kind start count)

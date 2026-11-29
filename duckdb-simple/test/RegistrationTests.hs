@@ -26,6 +26,7 @@ import Database.DuckDB.Simple.Generic (DuckValue (..), ViaDuckDB (..))
 import Database.DuckDB.Simple.Internal (withBytes, withConnectionFactory, withConnectionHandle)
 import qualified Database.DuckDB.Simple.Logging as Logging
 import Database.DuckDB.Simple.LogicalRep (LogicalTypeRep (..), StructValue, UnionValue)
+import qualified Database.DuckDB.Simple.ObjectCache as ObjectCache
 import qualified Database.DuckDB.Simple.QueryMetrics as Metrics
 import qualified Database.DuckDB.Simple.Secret as Secret
 import qualified Database.DuckDB.Simple.V2.FunctionDocs as Docs
@@ -61,6 +62,7 @@ registrationTests =
     , testCase "table state and typed default parameter" testTable
     , testCase "a table function reports plan text and scan metrics" testTablePlanAndMetrics
     , testCase "a Haskell secret type creates secrets that DuckDB stores and finds" testSecrets
+    , testCase "the object cache keeps one value for each type and key" testObjectCache
     , testCase "custom type and normal and try cast" testCast
     , testCase "a composite value with a member of a custom type binds with no registered cast" testCastAliasMembers
     , testCase "a second cast for the same pair of types has no effect" testCastSecond
@@ -533,6 +535,24 @@ testSecrets = withConnection ":memory:" \connection -> do
   fmap (Secret.secretName . fst) <$> Secret.lookupSecret connection "gs://other" "haskell_token" >>= (@?= Just "from_haskell")
   Secret.getSecret connection "missing" >>= (@?= Nothing)
   query_ connection "SELECT name FROM duckdb_secrets() ORDER BY name" >>= (@?= map Only ["from_haskell", "from_sql" :: Text])
+
+testObjectCache :: Assertion
+testObjectCache = withEnvironment \environment -> withInstance environment [] \inst -> do
+  runs <- newIORef (0 :: Int)
+  let make = atomicModifyIORef' runs (\n -> (n + 1, ())) >> pure (42 :: Int)
+  ObjectCache.cachedObject inst "answer" make >>= (@?= 42)
+  ObjectCache.cachedObject inst "answer" make >>= (@?= 42)
+  readIORef runs >>= (@?= 1)
+  -- Another type has its own keys.
+  ObjectCache.cachedObject inst "answer" (pure ("text" :: Text)) >>= (@?= "text")
+  ObjectCache.deleteCachedObject (Proxy @Int) inst "answer"
+  ObjectCache.cachedObject inst "answer" make >>= (@?= 42)
+  readIORef runs >>= (@?= 2)
+  -- A failed action keeps no value.
+  try (ObjectCache.cachedObject inst "failed" (throwIO (userError "no value") :: IO Int)) >>= \case
+    Left (_ :: SQLError) -> pure ()
+    Right value -> assertFailure ("expected an error, got " <> show value)
+  ObjectCache.cachedObject inst "failed" (pure (7 :: Int)) >>= (@?= 7)
 
 testCast :: Assertion
 testCast = withConnection ":memory:" \connection -> do

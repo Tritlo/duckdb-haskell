@@ -24,6 +24,7 @@ module Database.DuckDB.Simple.Callback (
   withCallbackResources,
   withCallbackResourcesFinally,
   transferCallbackState,
+  callbackStateDestructor,
   readCallbackState,
   runCallback,
   runCallbackWith,

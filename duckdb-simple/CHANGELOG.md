@@ -22,6 +22,9 @@ for the upgrade instructions.
   settings and macros do not change a read. The `Variant` payload keeps its
   form. DuckDB 2.1 converts a VARIANT of at most 127 nested levels below its
   root, and raises an Invalid Input Error for a deeper value.
+- Add `Database.DuckDB.Simple.ObjectCache`. `cachedObject` keeps a Haskell
+  value in the object cache of an instance, by type and key, and runs its
+  action one time for each key.
 - Add `Database.DuckDB.Simple.Secret`. `createSecret`, `getSecret`, and
   `lookupSecret` create and read DuckDB secrets. `registerSecretType` defines
   a secret type whose `CREATE SECRET` runs a Haskell function.

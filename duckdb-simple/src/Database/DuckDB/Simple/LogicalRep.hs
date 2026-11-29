@@ -35,14 +35,14 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Data.Word (Word16, Word64, Word8)
+import Data.Word (Word16, Word32, Word64)
 import Database.DuckDB.Simple.Native (LogicalTypeId (..), logicalTypeIdName)
 
 -- | A Haskell description of a DuckDB logical type tree. See
 -- Note [Type aliases] for 'LogicalTypeAlias'.
 data LogicalTypeRep
   = LogicalTypeScalar LogicalTypeId
-  | LogicalTypeDecimal !Word8 !Word8
+  | LogicalTypeDecimal !Word32 !Word32
   | LogicalTypeCollatedVarchar !Text
   | LogicalTypeGeometry !(Maybe Text)
   | LogicalTypeGeography !(Maybe Text)

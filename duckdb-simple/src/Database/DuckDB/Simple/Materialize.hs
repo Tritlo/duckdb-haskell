@@ -37,7 +37,9 @@ import qualified Data.Text as Text
 import Data.Void (Void)
 import Data.Word (Word16, Word32, Word64, Word8)
 import Database.DuckDB.Simple.Element (
+  chunkDecodeBlob,
   chunkIsRowValid,
+  decodeBigNum,
   decodeElement,
   duckDBHugeIntToInteger,
   vectorElementType,
@@ -525,10 +527,12 @@ prepareGeometryReader readFactory vector = do
     FieldNull -> pure FieldNull
     _ -> throwInternalError (Text.pack "GEOMETRY cast did not produce a BLOB")
 
--- | Read a DECIMAL. DuckDB stores it in the smallest integer type for its width.
--- See Note [Vector memory layouts] in "Database.DuckDB.Simple.Element".
-decimalStorage :: Ptr Void -> Word8 -> Int -> IO Integer
+-- | Read a DECIMAL. DuckDB stores it in the smallest integer type for its
+-- width, and a DECIMAL wider than 38 digits as a BIGNUM. See
+-- Note [Vector memory layouts] in "Database.DuckDB.Simple.Element".
+decimalStorage :: Ptr Void -> Word32 -> Int -> IO Integer
 decimalStorage dataPtr width rowIdx
+  | width > 38 = chunkDecodeBlob dataPtr (fromIntegral rowIdx) >>= decodeBigNum
   | width <= 4 = toInteger <$> peekElemOff (castPtr dataPtr :: Ptr Int16) rowIdx
   | width <= 9 = toInteger <$> peekElemOff (castPtr dataPtr :: Ptr Int32) rowIdx
   | width <= 18 = toInteger <$> peekElemOff (castPtr dataPtr :: Ptr Int64) rowIdx

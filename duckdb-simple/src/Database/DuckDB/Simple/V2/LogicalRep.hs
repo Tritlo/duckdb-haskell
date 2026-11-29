@@ -114,8 +114,8 @@ convertLogicalType factory dictionary logical = do
     DuckDBV2LogicalTypeIdMap -> LogicalTypeMap <$> child 0 <*> child 1
     DuckDBV2LogicalTypeIdDecimal ->
       LogicalTypeDecimal
-        <$> parameter 0 (\_ value -> output (c_duckdb_v2_value_get_utinyint value))
-        <*> parameter 1 (\_ value -> output (c_duckdb_v2_value_get_utinyint value))
+        <$> parameter 0 (\_ value -> output (c_duckdb_v2_value_get_uint value))
+        <*> parameter 1 (\_ value -> output (c_duckdb_v2_value_get_uint value))
     DuckDBV2LogicalTypeIdEnum -> case dictionary of
       OmitEnumDictionary -> pure (LogicalTypeEnum (listArray (0, -1) []))
       ReadEnumDictionary -> do
@@ -183,12 +183,12 @@ logicalTypeFromRepWith factory resolve = create
       LogicalTypeGeometry crs -> crsType LogicalTypeIdGeometry crs
       LogicalTypeGeography crs -> crsType LogicalTypeIdGeography crs
       LogicalTypeDecimal width scale -> do
-        when (width < 1 || width > 38 || scale > width) $
+        when (width < 1 || scale > width) $
           throwInvalidArgument (Text.pack "invalid DECIMAL width or scale")
         construct
           DuckDBV2LogicalTypeIdDecimal
           []
-          [output (c_duckdb_v2_value_create_utinyint factory width), output (c_duckdb_v2_value_create_utinyint factory scale)]
+          [output (c_duckdb_v2_value_create_uint factory width), output (c_duckdb_v2_value_create_uint factory scale)]
       LogicalTypeList element -> construct DuckDBV2LogicalTypeIdList [] [boxed element]
       -- See Note [Sized ARRAY bounds] in "Database.DuckDB.Simple.Native".
       LogicalTypeArray element size -> do

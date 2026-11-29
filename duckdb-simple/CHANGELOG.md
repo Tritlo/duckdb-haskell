@@ -41,6 +41,9 @@ for the upgrade instructions.
 - `TableCallbacks` has two optional fields: `tableToStringCallback` reports
   the key-value pairs that EXPLAIN shows for the scan, and
   `tableMetricsCallback` reports the operator metrics of the scan.
+- The width and scale of `LogicalTypeDecimal` and `DecimalValue` are
+  `Word32`. DuckDB 2.1 accepts a DECIMAL wider than 38 digits and stores it as
+  a BIGNUM. Such a value reads and binds exactly.
 - `logicalTypeSQL` gives a collated VARCHAR as DuckDB 2.1 does, for example
   `VARCHAR('nocase')`, and quotes the four new keywords of DuckDB 2.1.
 - Read and bind the GEOGRAPHY type of DuckDB 2.1. `RawGeography` in

@@ -1833,12 +1833,29 @@ uhugeIntDuckValue :: DuckDBV2FactoryHandle -> Integer -> IO DuckDBV2ValueHandle
 uhugeIntDuckValue factory value = integerToUHugeInt value >>= \huge -> with huge (\ptr -> output (c_duckdb_v2_value_create_uhugeint factory (ConstPtr ptr)))
 
 decimalDuckValue :: DuckDBV2FactoryHandle -> DecimalValue -> IO DuckDBV2ValueHandle
-decimalDuckValue factory DecimalValue{decimalWidth, decimalScale, decimalInteger} = do
-  when (decimalWidth < 1 || decimalWidth > 38 || decimalScale > decimalWidth) $
+decimalDuckValue factory decimal@DecimalValue{decimalWidth, decimalScale, decimalInteger} = do
+  when (decimalWidth < 1 || decimalScale > decimalWidth) $
     throwInvalidArgument "invalid DECIMAL width or scale"
   when (abs decimalInteger >= 10 ^ decimalWidth) $ throwConversionError "DECIMAL value exceeds declared precision"
-  huge <- integerToHugeInt decimalInteger
-  with huge (\ptr -> output (c_duckdb_v2_value_create_decimal factory (ConstPtr ptr) (fromIntegral decimalWidth) (fromIntegral decimalScale)))
+  if decimalWidth <= 38
+    then do
+      huge <- integerToHugeInt decimalInteger
+      with huge (\ptr -> output (c_duckdb_v2_value_create_decimal factory (ConstPtr ptr) (fromIntegral decimalWidth) (fromIntegral decimalScale)))
+    else
+      -- A value of 128 bits cannot hold a wider DECIMAL. The exact text of the
+      -- value casts to its type.
+      bracket (textDuckValue factory (decimalText decimal)) destroyValue \text ->
+        bracket (logicalTypeFromRep factory (LogicalTypeDecimal decimalWidth decimalScale)) destroyLogicalType (defaultCast factory text)
+
+-- | The exact SQL text of a DECIMAL value, for example @-1.50@.
+decimalText :: DecimalValue -> Text
+decimalText DecimalValue{decimalScale, decimalInteger} =
+  let digits = Text.pack (show (abs decimalInteger))
+      scale = fromIntegral decimalScale
+      padded = Text.replicate (scale + 1 - Text.length digits) "0" <> digits
+      (whole, fraction) = Text.splitAt (Text.length padded - scale) padded
+      sign = if decimalInteger < 0 then "-" else ""
+  in  sign <> if scale == 0 then whole else whole <> "." <> fraction
 
 intervalDuckValue :: DuckDBV2FactoryHandle -> IntervalValue -> IO DuckDBV2ValueHandle
 intervalDuckValue factory IntervalValue{intervalMonths, intervalDays, intervalMicros} =

@@ -12,8 +12,10 @@
 -- Result decoding uses them for the types whose element needs no logical type
 -- metadata.
 module Database.DuckDB.Simple.Element (
+  chunkDecodeBlob,
   chunkIsRowValid,
   containsType,
+  decodeBigNum,
   decodeElement,
   duckDBHugeIntToInteger,
   timeTzMaxOffsetSeconds,

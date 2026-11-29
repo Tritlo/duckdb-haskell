@@ -104,7 +104,7 @@ import System.Mem (getAllocationCounter, performMajorGC)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, defaultMain, testGroup)
 import Test.Tasty.HUnit
-import TestUtils (NativeTimestamp (..), assertInputError, assertRangeError, sized)
+import TestUtils (NativeTimestamp (..), assertInputError, assertRangeError, assertSqlErrorType, sized)
 
 -- | The type requested by a field parser.
 data FieldTypeOf = FieldTypeOf LogicalTypeRep
@@ -1296,10 +1296,12 @@ valueRegressionTests =
           , DecimalValue 38 38 1
           , DecimalValue 2 1 (-15)
           , DecimalValue 1 0 7
+          , -- DuckDB 2.1 accepts a DECIMAL wider than 38 digits.
+            DecimalValue 39 0 1
           ]
         -- The encoder raises an error for a value that it cannot encode.
         assertRangeError (query conn "SELECT ?" (Only (DecimalValue 2 1 100)) :: IO [Only DecimalValue])
-        forM_ [DecimalValue 39 0 1, DecimalValue 2 3 1, DecimalValue 0 0 0] \decimal ->
+        forM_ [DecimalValue 2 3 1, DecimalValue 0 0 0] \decimal ->
           assertInputError (query conn "SELECT ?" (Only decimal) :: IO [Only DecimalValue])
         (query conn "SELECT ?" (Only (Nothing :: Maybe DecimalValue)) :: IO [Only (Maybe DecimalValue)]) >>= (@?= [Only Nothing])
     , testCase "a Map binds as a MAP parameter in each SQL form" $ withConnection ":memory:" \conn -> do
@@ -1584,6 +1586,16 @@ valueRegressionTests =
             struct = singleField (LogicalTypeDecimal 38 9) (FieldDecimal decimal)
         [Only result] <- query conn "SELECT ?" (Only struct) :: IO [Only (StructValue FieldValue)]
         structValueFields result @?= structValueFields struct
+    , testCase "a DECIMAL wider than 38 digits reads and binds exactly" $ withConnection ":memory:" \conn -> do
+        -- DuckDB 2.1 stores a DECIMAL wider than 38 digits as a BIGNUM.
+        let wide = DecimalValue 50 2 12345678901234567890123456789012345678901234
+            negative = DecimalValue 60 30 (-500000000000000000000000000000)
+        query_ conn "SELECT 123456789012345678901234567890123456789012.34::DECIMAL(50,2), (-0.5)::DECIMAL(60,30)"
+          >>= (@?= [(FieldDecimal wide, FieldDecimal negative)])
+        query conn "SELECT typeof(?), ?::VARCHAR, ?::VARCHAR" (FieldDecimal wide, FieldDecimal wide, FieldDecimal negative)
+          >>= (@?= [("DECIMAL(50,2)" :: Text, "123456789012345678901234567890123456789012.34" :: Text, "-0.500000000000000000000000000000" :: Text)])
+        query_ conn "SELECT 1.5::DECIMAL(50,2)::VARIANT, [1.5::DECIMAL(40,1)]"
+          >>= (@?= [(Variant (FieldDecimal (DecimalValue 50 2 150)), FieldList [FieldDecimal (DecimalValue 40 1 15)])])
     , testCase "DECIMAL and ENUM columns decode at each storage width" $ withConnection ":memory:" \conn -> do
         -- Each column has a NULL between values, so one reader serves valid and invalid rows.
         forM_ [(4, 1), (9, 3), (18, 3), (38, 9)] \(width, scale) -> do
@@ -1818,7 +1830,8 @@ valueRegressionTests =
     , testCase "invalid DECIMAL width scale and magnitude are rejected" $ withConnection ":memory:" \conn ->
         forM_
           [ (DecimalValue 0 0 0, assertInputError)
-          , (DecimalValue 39 0 0, assertInputError)
+          , -- The largest width of DuckDB 2.1 is the setting max_decimal_width.
+            (DecimalValue 1000002 0 0, assertSqlErrorType ErrorQueryBinder)
           , (DecimalValue 2 3 1, assertInputError)
           , (DecimalValue 2 0 100, assertRangeError)
           , (DecimalValue 2 0 (-100), assertRangeError)

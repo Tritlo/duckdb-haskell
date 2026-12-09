@@ -11,11 +11,11 @@
 module Main (main) where
 
 import Control.Exception (ErrorCall, displayException, try)
-import Control.Monad (forM_)
 import Data.Coerce (coerce)
 import Data.Int (Int64)
 import qualified Data.Text as Text
 import Data.Void (Void)
+import DataFrame.Core ((=:))
 import qualified DataFrame.Core as DataFrame
 import qualified DataFrame.IO.Arrow as DataFrameArrow
 import Database.DuckDB.FFI.V2 (ArrowArray (..), ArrowSchema (..))
@@ -38,24 +38,34 @@ dataframeTests streaming =
   testGroup
     (if streaming then "native streaming" else "materialized")
     [ testCase "several batches remain readable after connection close" do
-        (rowCount, batches) <- withDb \conn ->
-          foldArrow
-            conn
-            "SELECT i::INTEGER AS id, CASE WHEN i % 3 = 0 THEN NULL ELSE i - 2500 END AS \"íslenska_λ\", (i::FLOAT / 4)::FLOAT AS small, CASE WHEN i % 5 = 0 THEN NULL ELSE i::DOUBLE / 4 END AS real, CASE WHEN i % 7 = 0 THEN NULL WHEN i % 7 = 1 THEN '' ELSE ? || i::VARCHAR END AS label, NULL::BIGINT AS missing FROM range(?::BIGINT) t(i)"
-            ("λ\0雪" :: Text.Text, 5000 :: Int64)
-            (0 :: Int, [])
-            \(offset, acc) schema array -> do
-              assertLiveSchema schema
-              count <- fromIntegral . (getField @"length") <$> peek array
-              frame <- DataFrameArrow.arrowToDataframe (castPtr schema) (castPtr array)
-              assertConsumed schema array
-              pure (offset + count, (offset, count, frame) : acc)
-        rowCount @?= 5000
+        batches <-
+          reverse <$> withDb \conn ->
+            foldArrow
+              conn
+              ( Query $
+                  Text.unlines
+                    [ "SELECT"
+                    , "  i::INTEGER AS id,"
+                    , "  CASE WHEN i % 3 = 0 THEN NULL ELSE i - 2500 END AS \"íslenska_λ\","
+                    , "  (i::FLOAT / 4)::FLOAT AS small,"
+                    , "  CASE WHEN i % 5 = 0 THEN NULL ELSE i::DOUBLE / 4 END AS real,"
+                    , "  CASE WHEN i % 7 = 0 THEN NULL WHEN i % 7 = 1 THEN '' ELSE ? || i::VARCHAR END AS label,"
+                    , "  NULL::BIGINT AS missing"
+                    , "FROM range(?::BIGINT) t(i)"
+                    ]
+              )
+              ("λ\0雪" :: Text.Text, 5000 :: Int64)
+              []
+              \acc schema array -> do
+                assertLiveSchema schema
+                frame <- DataFrameArrow.arrowToDataframe (castPtr schema) (castPtr array)
+                assertConsumed schema array
+                pure (frame : acc)
         assertBool "multiple native batches" (length batches > 1)
-        forM_ batches \(offset, count, frame) -> do
-          let expected = expectedFrame [offset .. offset + count - 1]
-          DataFrame.columnNames frame @?= DataFrame.columnNames expected
-          frame @?= expected
+        let combined = mconcat batches
+            expected = expectedFrame [0 .. 4999]
+        DataFrame.columnNames combined @?= DataFrame.columnNames expected
+        combined @?= expected
     , testCase "an unsupported type releases the failed export" $
         withDb \conn -> do
           -- Import one supported column before the unsupported column fails.
@@ -81,13 +91,13 @@ dataframeTests streaming =
 -- | Construct the expected values independently of the Arrow buffer layout.
 expectedFrame :: [Int] -> DataFrame.DataFrame
 expectedFrame rows =
-  DataFrame.fromNamedColumns
-    [ ("id", DataFrame.fromList rows)
-    , ("íslenska_λ", DataFrame.fromList [if i `rem` 3 == 0 then Nothing else Just (i - 2500) | i <- rows])
-    , ("small", DataFrame.fromList [fromIntegral i / 4 :: Double | i <- rows])
-    , ("real", DataFrame.fromList [if i `rem` 5 == 0 then Nothing else Just (fromIntegral i / 4 :: Double) | i <- rows])
-    , ("label", DataFrame.fromList [label i | i <- rows])
-    , ("missing", DataFrame.fromList [Nothing :: Maybe Int | _ <- rows])
+  DataFrame.fromColumns
+    [ "id" =: rows
+    , "íslenska_λ" =: [if i `rem` 3 == 0 then Nothing else Just (i - 2500) | i <- rows]
+    , "small" =: [fromIntegral i / 4 :: Double | i <- rows]
+    , "real" =: [if i `rem` 5 == 0 then Nothing else Just (fromIntegral i / 4 :: Double) | i <- rows]
+    , "label" =: [label i | i <- rows]
+    , "missing" =: [Nothing :: Maybe Int | _ <- rows]
     ]
   where
     label i

@@ -127,6 +127,8 @@ typedRegistrationTests =
     , testCase "typed registration rejects a type with no declaration" testNoDeclaration
     , testCase "a newtype with a sized ARRAY type text declares an ARRAY in each position" testSizedArray
     , testCase "record field outside the range of its declared type" testRecordFieldRange
+    , testCase "a collation compares and sorts by the result of its function" testCollation
+    , testCase "a table in-out function gives rows for each row of its table" testTableInOut
     , testCase "table function runs one time for each scan" testTableRuns
     , -- A defect can make the scan run without end. Then the time limit fails
       -- the case. The limit is long, because the suite also runs under Valgrind.
@@ -301,7 +303,7 @@ testCallbackErrorTypes = withDirectory \directory -> withConnection ":memory:" \
   createTableFunction conn "error_init" ["n"] \() -> failing >> pure [Only (1 :: Int64)]
   createTableFunction conn "error_exec" ["n"] \() -> unsafeInterleaveIO (failing >> pure [Only (1 :: Int64)])
   registerCustomType conn "error_target" (TypeExpression "BIGINT")
-  R.registerCast conn (TypeExpression "BIGINT") (TypeExpression "error_target") Nothing \_ _ -> failing
+  R.registerCast conn (TypeExpression "BIGINT") (TypeExpression "error_target") Nothing \_ _ _ -> failing
   registerPragmaFunction conn "error_query_pragma" [] (QueryPragma \() -> failing >> pure "SELECT 1")
   registerPragmaFunction conn "error_exec_pragma" [] (ExecPragma \() -> failing)
   registerCustomOption conn (customOption "error_option" (TypeExpression "BIGINT")){customOptionUpdate = Just \_ -> failing}
@@ -393,9 +395,6 @@ testCallbackErrorPolicy = do
         , ErrorConfigurationPermission
         , ErrorResourceInUse
         , ErrorApi
-        , ErrorIOFileNotFound
-        , ErrorIOReadFailure
-        , ErrorIOEof
         , ErrorInputParameterInvalid
         , ErrorInputMetadataDeferred
         , ErrorIONetwork
@@ -404,6 +403,7 @@ testCallbackErrorPolicy = do
         ]
       expectedType errorType
         | errorType `elem` invalidInput = ErrorInputInvalid
+        | errorType `elem` [ErrorIOReadFailure, ErrorIOEof] = ErrorIOGeneral
         | otherwise = errorType
   outcomes
     @?= [ (errorType, Just (expectedType errorType), [Only 0], [Only 42], [Only 42])
@@ -1213,8 +1213,10 @@ testTableIntegers = withConnection ":memory:" \conn -> do
         )
   query_ conn "SELECT k, l, n, p::VARCHAR FROM typed_text_maps()"
     >>= (@?= [(keyed, listed, maps, "{7=1.500}" :: Text) | maps <- nestedMaps])
-  -- DuckDB sums a UHUGEINT column as a DOUBLE.
-  query_ conn "SELECT typeof(sum(v)), sum(v) FROM typed_naturals()" >>= (@?= [("DOUBLE" :: Text, 2 ^ (128 :: Int) :: Double)])
+  -- DuckDB 2.1 sums a UHUGEINT column as a UHUGEINT, and the sum of these
+  -- values is outside its range.
+  query_ conn "SELECT typeof(sum(v)), sum(v) FROM typed_naturals() WHERE label = 'small'" >>= (@?= [("UHUGEINT" :: Text, 7 :: Natural)])
+  assertSqlError "Overflow in UHUGEINT addition" (query_ conn "SELECT sum(v) FROM typed_naturals()" :: IO [Only Natural])
   -- toDuckValue raises an error for a value outside the range. A BIGNUM value
   -- would reach the HUGEINT column, and DuckDB casts the BIGNUM 2^128 to 0.
   let outside typeName = "Conversion Error: duckdb-simple: the value 340282366920938463463374607431768211456 is outside the range of " <> typeName
@@ -1535,8 +1537,6 @@ testSizedArray = withConnection ":memory:" \conn -> do
       }
   createTableFunction conn "sized_table" ["total"] \(Only values) -> pure [Only (total values)]
   -- The third part is the type of the error for a LIST of another length.
-  -- DuckDB casts the parameter of a table function as a constant value, and
-  -- that cast raises ErrorInputInvalid "Failed to cast value".
   let positions :: [(String, Text -> Text, ErrorType)]
       positions =
         [ ("scalar argument", \v -> "SELECT sized_argument(" <> v <> ")", ErrorTypeConversion)
@@ -1545,7 +1545,7 @@ testSizedArray = withConnection ":memory:" \conn -> do
         , ("list argument", \v -> "SELECT sized_list([" <> v <> "])", ErrorTypeConversion)
         , ("record field", \v -> "SELECT sized_record({'boxed': " <> v <> "})", ErrorTypeConversion)
         , ("aggregate argument", \v -> "SELECT sized_aggregate(" <> v <> ")", ErrorTypeConversion)
-        , ("table function parameter", \v -> "SELECT * FROM sized_table(" <> v <> ")", ErrorInputInvalid)
+        , ("table function parameter", \v -> "SELECT * FROM sized_table(" <> v <> ")", ErrorTypeConversion)
         ]
       values :: ErrorType -> [(String, Text, Either (ErrorType, Text) Int64)]
       values lengthError =
@@ -1965,7 +1965,7 @@ closureKinds =
     , \token -> withConnection ":memory:" \conn -> do
         registerCustomType conn "closure_type" (TypeExpression "BIGINT")
         -- The callback reads the token in each call, so its closure keeps the token.
-        R.registerCast conn (TypeExpression "BIGINT") (TypeExpression "closure_type") Nothing \info _ ->
+        R.registerCast conn (TypeExpression "BIGINT") (TypeExpression "closure_type") Nothing \_ info _ ->
           readIORef token >> writeNullRows info
         query_ conn "SELECT CAST(41::BIGINT AS closure_type) IS NULL" >>= (@?= [Only True])
     )
@@ -2021,3 +2021,32 @@ closureScan :: IORef Int64 -> [Text] -> IO (Maybe Replacement)
 closureScan token parts = do
   void (readIORef token)
   pure (if parts == ["closure_table"] then Just (ReplaceWithQuery "SELECT 42::BIGINT AS value") else Nothing)
+
+-- | A collation compares and sorts by its function. Only a combinable
+-- collation can follow another collation.
+testCollation :: Assertion
+testCollation = withConnection ":memory:" \conn -> do
+  createCollation conn "haskell_ci" False Text.toLower
+  createCollation conn "haskell_ci_combinable" True Text.toLower
+  query_ conn "SELECT 'ABC' COLLATE haskell_ci = 'abc', 'B' COLLATE haskell_ci < 'a'" >>= (@?= [(True, False)])
+  query_ conn "SELECT s FROM (VALUES ('b'), ('A'), ('c')) t(s) ORDER BY s COLLATE haskell_ci" >>= (@?= map Only ["A", "b", "c" :: Text])
+  query_ conn "SELECT 'ABC' COLLATE nfc.haskell_ci_combinable = 'abc'" >>= (@?= [Only True])
+  -- A NULL text compares as NULL and sorts last, as without a collation.
+  query_ conn "SELECT NULL::VARCHAR COLLATE haskell_ci = 'a'" >>= (@?= [Only (Nothing :: Maybe Bool)])
+  query_ conn "SELECT s FROM (VALUES ('b'), (NULL), ('A')) t(s) ORDER BY s COLLATE haskell_ci"
+    >>= (@?= map Only [Just "A", Just "b", Nothing :: Maybe Text])
+  assertSqlError "" (query_ conn "SELECT 'ABC' COLLATE nfc.haskell_ci = 'abc'" :: IO [Only Bool])
+
+-- | A table in-out function converts each input row and writes its result
+-- rows over as many output chunks as they need.
+testTableInOut :: Assertion
+testTableInOut = withConnection ":memory:" \conn -> do
+  createTableInOutFunction conn "haskell_repeat" ["word", "n"] \(word, times) ->
+    pure [(word :: Text, index) | index <- [1 .. times :: Int64]]
+  query_ conn "SELECT word, n FROM haskell_repeat((SELECT * FROM (VALUES ('a', 2::BIGINT), ('b', 1::BIGINT)) t(w, k))) ORDER BY ALL"
+    >>= (@?= [("a" :: Text, 1 :: Int64), ("a", 2), ("b", 1)])
+  -- One input row gives more rows than an output chunk holds.
+  query_ conn "SELECT count(*), sum(n) FROM haskell_repeat((SELECT 'x', 5000::BIGINT))" >>= (@?= [(5000 :: Int64, 12502500 :: Int64)])
+  -- The table has more rows than one input chunk.
+  query_ conn "SELECT count(*) FROM haskell_repeat((SELECT 'x', 1::BIGINT FROM range(10000)))" >>= (@?= [Only (10000 :: Int64)])
+  assertSqlError "haskell_repeat" (query_ conn "SELECT * FROM haskell_repeat((SELECT 'x', 'not a number'))" :: IO [(Text, Int64)])

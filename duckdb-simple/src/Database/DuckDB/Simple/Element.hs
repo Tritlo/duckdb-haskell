@@ -12,8 +12,10 @@
 -- Result decoding uses them for the types whose element needs no logical type
 -- metadata.
 module Database.DuckDB.Simple.Element (
+  chunkDecodeBlob,
   chunkIsRowValid,
   containsType,
+  decodeBigNum,
   decodeElement,
   duckDBHugeIntToInteger,
   timeTzMaxOffsetSeconds,
@@ -138,8 +140,8 @@ vectorElementType :: DuckDBV2VectorHandle -> IO DuckDBV2LogicalTypeId
 vectorElementType vector = withVectorType vector (output . c_duckdb_v2_logical_type_get_id)
 
 -- | Decode the element at an index of a vector's data. The type must not need
--- logical type metadata: DECIMAL, ENUM, GEOMETRY, and nested types use their own
--- decoders. The caller checks validity.
+-- logical type metadata: DECIMAL, ENUM, GEOMETRY, GEOGRAPHY, and nested types
+-- use their own decoders. The caller checks validity.
 decodeElement :: DuckDBV2LogicalTypeId -> Ptr Void -> Int -> IO FieldValue
 decodeElement dtype dataPtr rowIdx = case dtype of
   DuckDBV2LogicalTypeIdBoolean -> do

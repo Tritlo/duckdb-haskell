@@ -1,6 +1,6 @@
 # duckdb-haskell
 
-`duckdb-ffi` 2.0.1.0 and `duckdb-simple` 1.0.1.0 target DuckDB 2.0.1.
+`duckdb-ffi` 2.1.0.0 and `duckdb-simple` 1.1.0.0 target DuckDB 2.1.0.
 See [the pinned API, feature coverage, and build commands](docs/duckdb-2.0.md).
 
 ## duckdb-ffi
@@ -8,7 +8,7 @@ See [the pinned API, feature coverage, and build commands](docs/duckdb-2.0.md).
 Available on [Hackage](https://hackage.haskell.org/package/duckdb-ffi).
 `duckdb-ffi` provides low-level Haskell bindings to the
 [DuckDB](https://duckdb.org) [C API](https://duckdb.org/docs/api/c/overview).
-The package generates bindings from the pinned DuckDB 2.0 client headers with
+The package generates bindings from the pinned DuckDB 2.1 client headers with
 `hs-bindgen` 1.0. It provides `Database.DuckDB.FFI` for the retained C API and
 `Database.DuckDB.FFI.V2` for the new C API.
 
@@ -18,9 +18,9 @@ The package generates bindings from the pinned DuckDB 2.0 client headers with
   appenders, and Arrow integration.
 - Generates native types, layouts, callbacks, and calling-convention adapters.
 - Includes integration tests for the native bindings.
-- Covers all 548 retained and 641 V2 functions in the pinned 2.0.1 release.
+- Covers all 548 retained and 916 V2 functions in the pinned 2.1.0 headers.
 - `Database.DuckDB.FFI.V2` includes unstable C declarations and requires
-  exactly DuckDB 2.0.1.
+  exactly DuckDB 2.1.0.
 
 ### Generate the bindings
 
@@ -49,9 +49,9 @@ nix-shell dev/nix/shell.nix --run 'cabal build all --with-compiler=ghc -fsysteml
 ### Native library installation
 
 The automatic installer supports glibc Linux (x86_64 and aarch64) and macOS.
-It downloads the verified DuckDB 2.0.1 release into
-`$XDG_CACHE_HOME/duckdb-haskell/2.0.1` (usually
-`~/.cache/duckdb-haskell/2.0.1`). It verifies SHA256 before extraction.
+It downloads the verified DuckDB 2.1.0 release into
+`$XDG_CACHE_HOME/duckdb-haskell/2.1.0` (usually
+`~/.cache/duckdb-haskell/2.1.0`). It verifies SHA256 before extraction.
 It requires `curl`, `tar`, and `sha256sum` (`shasum` on macOS).
 The installer uses upstream `duckdb-shared-libs-PLATFORM.tar.gz` archives.
 It keeps shared-library symlinks and their versioned targets together.
@@ -59,6 +59,8 @@ Keep the installed native directory available while linked applications run.
 
 `duckdb-ffi/native.sha256` pins the release archives and their checksums.
 The Haskell package version can differ from the native library version.
+Upstream has not published the 2.1.0 release archives yet, so the automatic
+installer does not work until then. See [Pin updates](docs/duckdb-2.0.md#pin-updates).
 
 As in [Hasktorch](https://github.com/hasktorch/hasktorch/blob/master/libtorch-ffi/Setup.hs), you can choose the installation directory:
 
@@ -66,7 +68,7 @@ As in [Hasktorch](https://github.com/hasktorch/hasktorch/blob/master/libtorch-ff
 cabal build all --configure-option="--duckdb-install-dir=$PWD/.duckdb"
 ```
 
-Setup appends the version and platform, for example `.duckdb/2.0.1/linux-amd64`.
+Setup appends the version and platform, for example `.duckdb/2.1.0/linux-amd64`.
 Use an absolute path. Cabal tracks this option and reconfigures the package
 when it changes. You can also set it in `cabal.project.local`:
 
@@ -94,7 +96,7 @@ When building this repository, you can also pass `-fsystemlib` and
 `--extra-lib-dirs=/absolute/path/to/duckdb` on the command line.
 Supplying `extra-lib-dirs` also skips the download without the flag.
 
-Supply DuckDB 2.0.1 for this package release. A dynamically linked Haskell
+Supply DuckDB 2.1.0 for this package release. A dynamically linked Haskell
 program can resolve symbols from both FFI modules at startup.
 In Nix builds and shells, Setup uses Cabal and Nix to find the library and skips
 the download.
@@ -154,7 +156,11 @@ CI tests these GHC releases:
 The project and Docker use GHC 9.14.1 by default.
 Use `cabal build all --with-compiler=ghc-VERSION` to select another compiler.
 
-CI uses the pinned DuckDB 2.0.1 release archives on Linux and macOS ARM64.
+CI uses the pinned DuckDB 2.1.0 release archives on Linux and macOS ARM64.
+Its first job checks that the upstream tag of the pin points to the pinned
+commit and that `native.sha256` pins the archives of that release. Each other
+job needs this job, so CI stops before any build until upstream publishes
+2.1.0.
 Three jobs use the automatic download. Docker builds and tests both packages
 with the same release. Nix builds the pinned source and tests both packages.
 The tests check the loaded native version. With GHC 9.14.1, CI also installs

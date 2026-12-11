@@ -224,15 +224,10 @@ tests =
             sqlErrorType err @?= Just ErrorInputInvalid
             sqlErrorMessage err @?= "duckdb-simple: VARIANT objects need unique keys"
           Right _ -> assertFailure "expected the unique key check to reject two empty keys"
-    , testCase "metadata conversion recovers after preparation failure and ignores shadowing macros" $ withConnection ":memory:" \conn -> do
+    , testCase "a VARIANT read runs no SQL, so settings and shadowing macros do not change it" $ withConnection ":memory:" \conn -> do
         void (execute_ conn "SET GLOBAL max_expression_depth = 10")
-        failed <- try (query_ conn "SELECT 42::VARIANT" :: IO [Only Variant])
-        void (execute_ conn "SET GLOBAL max_expression_depth = 1000")
-        case failed of
-          Left SQLError{sqlErrorType} -> sqlErrorType @?= Just ErrorQueryBinder
-          Right _ -> assertFailure "expected the metadata preparation depth error"
-        -- The connection keeps the prepared metadata statement of the first successful decode.
         (query_ conn "SELECT {'a': 42::TINYINT}::VARIANT" :: IO [Only Variant]) >>= (@?= [Only (Variant (variantObject [("a", FieldInt8 42)]))])
+        void (execute_ conn "SET GLOBAL max_expression_depth = 1000")
         void (execute_ conn "CREATE MACRO variant_typeof(x) AS 'VARCHAR'")
         void (execute_ conn "CREATE MACRO list_transform(x,y) AS [42]")
         void (execute_ conn "CREATE MACRO variant_keys(x) AS ['wrong']")
@@ -240,7 +235,8 @@ tests =
           >>= (@?= [Only (Variant (FieldList [FieldInt8 42, FieldText "two"]))])
         (query_ conn "SELECT {'a': 42::TINYINT}::VARIANT" :: IO [Only Variant]) >>= (@?= [Only (Variant (variantObject [("a", FieldInt8 42)]))])
     , testCase "deep native arrays decode without a library depth limit" $ withConnection ":memory:" \conn ->
-        forM_ [128, 256 :: Int] \depth -> do
+        -- DuckDB 2.1 converts a VARIANT of at most 127 nested levels below its root.
+        forM_ [64, 126 :: Int] \depth -> do
           let expected = Variant (foldr (const (FieldList . pure)) (FieldWord64 7) [1 .. depth])
           (query conn "SELECT (repeat('[', ?) || '7' || repeat(']', ?))::JSON::VARIANT AS payload" (depth, depth) :: IO [Only Variant])
             >>= (@?= [Only expected])

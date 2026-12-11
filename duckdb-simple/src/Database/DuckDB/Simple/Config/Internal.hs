@@ -20,7 +20,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Database.DuckDB.Simple.Callback (targetCastFactory)
 import Database.DuckDB.Simple.FromField (FieldValue)
-import Database.DuckDB.Simple.Materialize (callbackReadFactory, materializeValue, readCallbackVariant)
+import Database.DuckDB.Simple.Materialize (callbackReadFactory, materializeValue)
 import Database.DuckDB.Simple.Native
 import Database.DuckDB.Simple.V2.Config (registerCustomOptionWith)
 import Database.DuckDB.Simple.V2.Registration (
@@ -63,11 +63,11 @@ registerCustomOptionOn target option = do
   registerCustomOptionWith
     target
     ( \handle -> withRegistrationFactory target \factory -> do
-        withIdentifier (customOptionName option) $ checked . c_duckdb_v2_custom_option_set_name handle
+        withText (customOptionName option) \text textLength -> checked (c_duckdb_v2_custom_option_set_name handle text textLength)
         withTypeDeclaration factory (customOptionType option) $ checked . c_duckdb_v2_custom_option_set_type handle
         forM_ (customOptionDefault option) \(DefaultValue make) ->
           bracket (make factory) destroyValue \native -> checked (c_duckdb_v2_custom_option_set_default_value handle native)
-        withText (customOptionDescription option) $ checked . c_duckdb_v2_custom_option_set_description handle
+        withText (customOptionDescription option) \text textLength -> checked (c_duckdb_v2_custom_option_set_description handle text textLength)
         mapM_
           ( \scope ->
               checked
@@ -84,5 +84,5 @@ updateWithValue casts update info context = withContextFactory context \factory 
   bracket
     (output (c_duckdb_v2_custom_option_update_get_value info))
     destroyValue
-    (materializeValue readCallbackVariant (callbackReadFactory casts factory))
+    (materializeValue (callbackReadFactory casts factory))
     >>= update

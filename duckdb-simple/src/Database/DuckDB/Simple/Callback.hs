@@ -9,6 +9,8 @@
 module Database.DuckDB.Simple.Callback (
   RegistrationTarget (..),
   withRegistrationFactory,
+  withDataSource,
+  withOperator,
   targetCastFactory,
   checkTargetThreads,
   checkQueryThreads,
@@ -22,6 +24,7 @@ module Database.DuckDB.Simple.Callback (
   withCallbackResources,
   withCallbackResourcesFinally,
   transferCallbackState,
+  callbackStateDestructor,
   readCallbackState,
   runCallback,
   runCallbackWith,
@@ -60,6 +63,20 @@ withRegistrationFactory target action = case target of
   ConnectionTarget connection -> withConnectionHandle connection $ \native -> withConnectionFactory native action
   ExtensionTarget _ context -> withContextFactory context action
 
+-- | Create a data source with the factory of a target. A table function or the
+-- COPY FROM side of a copy function scans with it. The function keeps a copy
+-- of the data source, so the action destroys the data source when it returns.
+withDataSource :: RegistrationTarget -> (DuckDBV2DataSourceHandle -> IO a) -> IO a
+withDataSource target action = withRegistrationFactory target \factory ->
+  bracket (output (c_duckdb_v2_data_source_create factory)) (destroy c_duckdb_v2_data_source_destroy) action
+
+-- | Create an operator with the factory of a target. A table in-out function
+-- runs it. The function keeps a copy of the operator, so the action destroys
+-- the operator when it returns.
+withOperator :: RegistrationTarget -> (DuckDBV2OperatorHandle -> IO a) -> IO a
+withOperator target action = withRegistrationFactory target \factory ->
+  bracket (output (c_duckdb_v2_operator_create factory)) (destroy c_duckdb_v2_operator_destroy) action
+
 -- | The factory for the casts that the library runs in the callbacks of a
 -- target. A connection target gives the factory of its instance. An extension
 -- target gives 'Nothing', because an extension has no instance. A callback with
@@ -70,8 +87,9 @@ withRegistrationFactory target action = case target of
 -- until the instance handle is destroyed. The library destroys that handle only
 -- after it closes each child of the instance (Note [Native handle ownership] in
 -- "Database.DuckDB.Simple.Internal"), and a callback runs only in a statement on
--- a connection of the instance. A callback keeps the factory and not the connection, for the
--- reason that withVariantReader in "Database.DuckDB.Simple.Copy.Internal" gives.
+-- a connection of the instance. A callback keeps the factory and not the
+-- connection, because a catalog-owned callback must not keep the managed
+-- instance alive.
 -- See Note [User casts and the casts of the library] in
 -- "Database.DuckDB.Simple.Materialize".
 targetCastFactory :: RegistrationTarget -> IO (Maybe DuckDBV2FactoryHandle)
@@ -251,9 +269,9 @@ thread.
 checkQueryThreads :: IO DuckDBV2ConfigHandle -> IO ()
 checkQueryThreads config = unless rtsSupportsBoundThreads do
   handle <- config
-  threads <- withIdentifier (Text.pack "threads") \key -> alloca \scope ->
+  threads <- withText (Text.pack "threads") \key keyLength -> alloca \scope ->
     bracket
-      (output (\value -> c_duckdb_v2_config_get_option_value handle key value scope))
+      (output (\value -> c_duckdb_v2_config_get_option_value handle key keyLength value scope))
       destroyValue
       (output . c_duckdb_v2_value_get_bigint)
   when (threads > 1) $
@@ -327,12 +345,12 @@ runCallbackAs fallback describe err action = mask \restore -> do
               then pure ()
               else do
                 c_duckdb_v2_error_info_set_code info fallback >>= checkCode
-                withText (Text.pack "Haskell callback failed") $ \message ->
-                  c_duckdb_v2_error_info_set_text info message >>= checkCode
+                withText (Text.pack "Haskell callback failed") $ \message messageLength ->
+                  c_duckdb_v2_error_info_set_text info message messageLength >>= checkCode
                 let (code, text) = describe failure
                 when (code /= fallback) $ c_duckdb_v2_error_info_set_code info code >>= checkCode
-                withText text $ \message ->
-                  c_duckdb_v2_error_info_set_text info message >>= checkCode
+                withText text $ \message messageLength ->
+                  c_duckdb_v2_error_info_set_text info message messageLength >>= checkCode
 
 {- Note [Errors that leave a callback]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -377,12 +395,10 @@ text, for example "Conversion Error: " for the code of ErrorTypeConversion, and
   and its body in the same way.
 - An SQLError of a type of typesWithoutOwnCode writes the code DuckDBV2ErrorApi
   and its message.
-- DuckDB cannot raise some codes again with their own type. Six codes
-  have no exception type in the map of the C API (TryGetExceptionTypeFromErrorCode
-  in capi_v2.cpp): the codes of ErrorApi, ErrorIOFileNotFound,
-  ErrorIOReadFailure, ErrorIOEof, ErrorInputParameterInvalid, and
-  ErrorInputMetadataDeferred. DuckDB raises them as Invalid Input, so the outer
-  statement fails with ErrorInputInvalid and "Invalid Input Error: ".
+- DuckDB's C API reports ErrorIOReadFailure and ErrorIOEof as ErrorIOGeneral
+  when they pass through a callback. It raises ErrorApi,
+  ErrorInputParameterInvalid, and ErrorInputMetadataDeferred as Invalid Input.
+  See TryGetExceptionTypeFromErrorCode in capi_v2.cpp.
 - Each other exception writes the code DuckDBV2ErrorApi and failureText: an
   SQLError without a type, a userError, or another exception.
 - A cast callback runs through runCallbackWith and not through this rule. It

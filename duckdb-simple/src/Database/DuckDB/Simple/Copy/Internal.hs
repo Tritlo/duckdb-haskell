@@ -43,17 +43,14 @@ import qualified Data.Text as Text
 import Data.Void (Void)
 import Database.DuckDB.Simple.Callback (attachOpaque, ignoreCallbackExceptions, readCallbackState, targetCastFactory, transferCallbackState)
 import Database.DuckDB.Simple.FromField (Field (..), FieldValue)
-import Database.DuckDB.Simple.Internal (Connection, withDatabaseHandle)
+import Database.DuckDB.Simple.Internal (Connection)
 import Database.DuckDB.Simple.Materialize (
   FallbackReaders (..),
   ReadFactory,
-  VectorReader,
   callbackReadFactory,
-  prepareGeometryReader,
+  fallbackReaders,
   prepareVectorReader,
-  readCallbackVariant,
   readFactoryHandle,
-  readInstanceVariant,
  )
 import Database.DuckDB.Simple.Native
 import Database.DuckDB.Simple.TypeScope (scopedTypeRep, withTypeScope)
@@ -68,7 +65,6 @@ import Database.DuckDB.Simple.V2.Copy (
   registerCopyFunctionWith,
   registerMultiFileFunctionWith,
  )
-import Database.DuckDB.Simple.V2.LogicalRep (logicalTypeToRep)
 import Foreign.C.ConstPtr (ConstPtr (..))
 import Foreign.Marshal.Array (withArray)
 import Foreign.Ptr (FunPtr, Ptr, castFunPtr, castPtr, nullPtr)
@@ -125,39 +121,34 @@ registerCopyToFunctionOn
 registerCopyToFunctionOn target name bindFn initFn sinkFn finalizeFn = do
   checkCopyName name
   casts <- targetCastFactory target
-  withVariantReader target \readVariant ->
-    registerCopyOn target name (Just (copyToSide casts readVariant bindFn initFn sinkFn finalizeFn)) Nothing
+  registerCopyOn target name (Just (copyToSide casts bindFn initFn sinkFn finalizeFn)) Nothing
 
 -- | Check the format name and register the native callbacks of each side.
 registerCopyOn :: RegistrationTarget -> Text -> Maybe CopyToCallbacks -> Maybe CopyFromCallbacks -> IO ()
 registerCopyOn target name to from = do
   checkCopyName name
-  registerCopyFunctionWith target (\function -> withIdentifier name (checked . c_duckdb_v2_copy_function_set_name function)) to from
+  registerCopyFunctionWith
+    target
+    (\function -> withText name (\text textLength -> checked (c_duckdb_v2_copy_function_set_name function text textLength)))
+    to
+    from
 
 -- | Raise the input error for a format name that is empty or contains NUL. A
 -- COPY TO side checks the name before the read of the state of the target.
 checkCopyName :: Text -> IO ()
 checkCopyName name = when (Text.null name || Text.any (== '\0') name) $ throwInvalidArgument "invalid copy function name"
 
--- | Use the host instance for a connection's COPY TO and a private one for an extension.
-withVariantReader :: RegistrationTarget -> (VectorReader -> IO a) -> IO a
-withVariantReader target action = case target of
-  -- A catalog-owned callback must not keep the managed instance alive.
-  ConnectionTarget connection -> withDatabaseHandle connection (action . readInstanceVariant)
-  ExtensionTarget _ _ -> action readCallbackVariant
-
 -- | The native COPY TO callbacks of the row-oriented functions. The first
 -- argument is the factory of 'targetCastFactory'.
 copyToSide
   :: forall bindState globalState
    . Maybe DuckDBV2FactoryHandle
-  -> VectorReader
   -> (CopyBindInfo -> IO bindState)
   -> (CopyInitInfo bindState -> IO globalState)
   -> (CopySinkInfo bindState globalState -> [[Field]] -> IO ())
   -> (CopyFinalizeInfo bindState globalState -> IO ())
   -> CopyToCallbacks
-copyToSide casts readVariant bindFn initFn sinkFn finalizeFn =
+copyToSide casts bindFn initFn sinkFn finalizeFn =
   (copyToCallbacks batch flush)
     { copyToBindCallback = Just bind
     , copyToInitCallback = Just initialize
@@ -175,7 +166,7 @@ copyToSide casts readVariant bindFn initFn sinkFn finalizeFn =
         `onException` (freeStablePtr stable >> releaseItems destroyLogicalType types)
     initialize info _ = do
       (state, _) <- readCallbackState (c_duckdb_v2_copy_to_init_get_bind_data info)
-      path <- output (c_duckdb_v2_copy_to_init_get_file_path info) >>= readText
+      path <- outputText (c_duckdb_v2_copy_to_init_get_file_path info)
       global <- initFn (CopyInitInfo state (Text.unpack path))
       transferCallbackState (attachOpaque (c_duckdb_v2_copy_to_init_set_init_data info)) global
     batch info context = withContextFactory context $ \factory -> do
@@ -184,7 +175,7 @@ copyToSide casts readVariant bindFn initFn sinkFn finalizeFn =
         bracket
           (output (c_duckdb_v2_copy_to_batch_take_input info))
           (destroy c_duckdb_v2_column_data_collection_destroy)
-          (materializeCollection (callbackReadFactory casts factory) readVariant types)
+          (materializeCollection (callbackReadFactory casts factory) types)
       transferCallbackState (attachOpaque (c_duckdb_v2_copy_to_batch_set_batch_data info)) rows
     flush info context = withTypeScope \scope -> withContextFactory context \factory -> do
       (state, types) <- readCallbackState (c_duckdb_v2_copy_to_flush_get_bind_data info)
@@ -224,10 +215,10 @@ copyBindingDestructor :: DuckDBV2OpaqueDestroyFn
 copyBindingDestructor = DuckDBV2OpaqueDestroyFn (castFunPtr copyBindingDestructorAddress)
 
 -- | Copy each scanned chunk before the scan invalidates its borrowed buffers.
--- The factory makes the chunk and reads GEOMETRY.
+-- The factory makes the chunk and reads VARIANT and GEOMETRY.
 materializeCollection
-  :: ReadFactory -> VectorReader -> [DuckDBV2LogicalTypeHandle] -> DuckDBV2ColumnDataCollectionHandle -> IO [[FieldValue]]
-materializeCollection readFactory readVariant types collection =
+  :: ReadFactory -> [DuckDBV2LogicalTypeHandle] -> DuckDBV2ColumnDataCollectionHandle -> IO [[FieldValue]]
+materializeCollection readFactory types collection =
   withArray types \typePtr ->
     bracket
       (output (c_duckdb_v2_data_chunk_create (readFactoryHandle readFactory) (ConstPtr typePtr) (fromIntegral (length types))))
@@ -248,7 +239,7 @@ materializeCollection readFactory readVariant types collection =
                         else do
                           rows <-
                             materializeChunkRows
-                              (FallbackReaders (logicalTypeToRep (readFactoryHandle readFactory)) readVariant (prepareGeometryReader readFactory))
+                              (fallbackReaders readFactory)
                               chunk
                           loop (rows : groups)
                 in  loop []
@@ -301,7 +292,7 @@ copyFromSide name readRows = (copyFromCallbacks bind execute){copyFromInitGlobal
   where
     width = length (rowColumnDeclarations (Proxy @row))
     bind info _ = do
-      path <- output (c_duckdb_v2_copy_from_bind_get_file_path info) >>= readText
+      path <- outputText (c_duckdb_v2_copy_from_bind_get_file_path info)
       count <- output (c_duckdb_v2_copy_from_bind_get_column_count info)
       when (fromIntegral count /= width) $
         throwInvalidArgument
@@ -313,7 +304,7 @@ copyFromSide name readRows = (copyFromCallbacks bind execute){copyFromInitGlobal
               <> Text.pack (show width)
           )
       let columns = takeWhile (< count) [0 ..]
-      names <- forM columns \index -> output (c_duckdb_v2_copy_from_bind_get_column_name info index) >>= readIdentifier
+      names <- forM columns \index -> outputText (c_duckdb_v2_copy_from_bind_get_column_name info index)
       types <- forM columns \index ->
         bracket
           (output (c_duckdb_v2_copy_from_bind_get_column_type info index))
@@ -323,12 +314,12 @@ copyFromSide name readRows = (copyFromCallbacks bind execute){copyFromInitGlobal
         (attachOpaque (c_duckdb_v2_copy_from_bind_set_bind_data info))
         (readRows (CopyFromInfo (Text.unpack path) names types))
     initialize info _ = do
-      scan <- readCallbackState (c_duckdb_v2_copy_from_init_global_get_bind_data info)
+      scan <- readCallbackState (c_duckdb_v2_data_source_init_global_get_bind_data info)
       remaining <- scan >>= newMVar :: IO (MVar [row])
-      transferCallbackState (attachOpaque (c_duckdb_v2_copy_from_init_global_set_global_state info)) remaining
+      transferCallbackState (attachOpaque (c_duckdb_v2_data_source_init_global_set_global_state info)) remaining
     execute info context = withContextFactory context \factory -> do
-      remaining <- readCallbackState (c_duckdb_v2_copy_from_exec_get_global_state info) :: IO (MVar [row])
-      chunk <- output (c_duckdb_v2_copy_from_exec_get_output_chunk info)
+      remaining <- readCallbackState (c_duckdb_v2_data_source_exec_get_global_state info) :: IO (MVar [row])
+      chunk <- output (c_duckdb_v2_data_source_exec_get_output_chunk info)
       -- The lock gives each row to one call only. See
       -- Note [Row lists of typed scans] in "Database.DuckDB.Simple.Typed.Table".
       modifyMVar_ remaining (writeRows factory chunk (take width [0 ..]))
@@ -357,8 +348,7 @@ registerCopyFunctionOn
 registerCopyFunctionOn target name (CopyTo bindFn initFn sinkFn finalizeFn) readRows = do
   checkCopyName name
   casts <- targetCastFactory target
-  withVariantReader target \readVariant ->
-    registerCopyOn target name (Just (copyToSide casts readVariant bindFn initFn sinkFn finalizeFn)) (Just (copyFromSide name readRows))
+  registerCopyOn target name (Just (copyToSide casts bindFn initFn sinkFn finalizeFn)) (Just (copyFromSide name readRows))
 
 -- | Options supplied to DuckDB's multi-file wrapper.
 data MultiFileOptions = MultiFileOptions
@@ -388,7 +378,7 @@ registerMultiFileFunctionOn target name singleFile MultiFileOptions{multiFileRea
   when (any (\value -> Text.null value || Text.any (== '\0') value) [name, singleFile]) $
     throwInvalidArgument "invalid multi-file function name"
   registerMultiFileFunctionWith target \function -> do
-    withText name (\(ConstPtr view) -> checked (c_duckdb_v2_multi_file_function_set_name function view))
-    withText singleFile (\(ConstPtr view) -> checked (c_duckdb_v2_multi_file_function_set_single_file_function function view))
-    forM_ multiFileReaderType \value -> withText value (\(ConstPtr view) -> checked (c_duckdb_v2_multi_file_function_set_reader_type function view))
-    forM_ multiFileExtension \value -> withText value (\(ConstPtr view) -> checked (c_duckdb_v2_multi_file_function_set_file_extension function view))
+    withText name (\view viewLength -> checked (c_duckdb_v2_multi_file_function_set_name function view viewLength))
+    withText singleFile (\view viewLength -> checked (c_duckdb_v2_multi_file_function_set_single_file_function function view viewLength))
+    forM_ multiFileReaderType \value -> withText value (\view viewLength -> checked (c_duckdb_v2_multi_file_function_set_reader_type function view viewLength))
+    forM_ multiFileExtension \value -> withText value (\view viewLength -> checked (c_duckdb_v2_multi_file_function_set_file_extension function view viewLength))

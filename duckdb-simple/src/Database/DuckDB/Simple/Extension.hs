@@ -85,10 +85,12 @@ module Database.DuckDB.Simple.Extension (
   extensionTarget,
   createFunction,
   createFunctionWithState,
+  createCollation,
   registerReplacementScan,
   registerCustomType,
   registerMultiFileFunction,
   createTableFunction,
+  createTableInOutFunction,
   createAggregate,
   MacroFunctionType (..),
   registerMacroFunction,
@@ -117,7 +119,7 @@ import Database.DuckDB.Simple.Copy.Internal (
 import qualified Database.DuckDB.Simple.Copy.Internal as Copy
 import Database.DuckDB.Simple.FromField (Field)
 import Database.DuckDB.Simple.FromRow (FromRow)
-import Database.DuckDB.Simple.Function.Internal (Function, FunctionResult, createFunctionOn, createFunctionWithStateOn)
+import Database.DuckDB.Simple.Function.Internal (Function, FunctionResult, createCollationOn, createFunctionOn, createFunctionWithStateOn)
 import Database.DuckDB.Simple.Logging.Internal (LogEntry)
 import qualified Database.DuckDB.Simple.Logging.Internal as Logging
 import Database.DuckDB.Simple.Native
@@ -125,7 +127,7 @@ import Database.DuckDB.Simple.Pragma.Internal (PragmaCallback)
 import qualified Database.DuckDB.Simple.Pragma.Internal as Pragma
 import Database.DuckDB.Simple.Typed (Replacement, TypedRow, replacementScanCallback)
 import Database.DuckDB.Simple.Typed.Aggregate (Aggregate, createAggregateOn)
-import Database.DuckDB.Simple.Typed.Table (createTableFunctionOn)
+import Database.DuckDB.Simple.Typed.Table (createTableFunctionOn, createTableInOutFunctionOn)
 import Database.DuckDB.Simple.V2.Registration (
   FunctionParameter,
   FunctionSignature (..),
@@ -156,8 +158,9 @@ runExtension initialize extension context err =
   runCallback (castPtr err) (initialize (Extension (DuckDBV2ExtensionHandle (castPtr extension)) (DuckDBV2ContextHandle (castPtr context))))
 
 -- | The registration target of the loading extension. Pass it to the
--- registration functions of the V2 modules, which take a 'RegistrationTarget'.
--- The typed functions of this module do not need it. The target is valid only
+-- registration functions that take a 'RegistrationTarget', for example those of
+-- the V2 modules and 'Database.DuckDB.Simple.Secret.registerSecretTypeOn'. The
+-- typed functions of this module do not need it. The target is valid only
 -- during 'runExtension'.
 extensionTarget :: Extension -> RegistrationTarget
 extensionTarget (Extension extension context) = ExtensionTarget extension context
@@ -171,6 +174,11 @@ createFunction = createFunctionOn . extensionTarget
 -- of 'Database.DuckDB.Simple.Function.createFunctionWithState' apply.
 createFunctionWithState :: (Function f) => Extension -> Text -> IO s -> (s -> f) -> IO ()
 createFunctionWithState = createFunctionWithStateOn . extensionTarget
+
+-- | Register a collation with the loading DuckDB host. The rules of
+-- 'Database.DuckDB.Simple.Function.createCollation' apply.
+createCollation :: Extension -> Text -> Bool -> (Text -> Text) -> IO ()
+createCollation = createCollationOn . extensionTarget
 
 -- | Register a replacement scan with the loading DuckDB host. The scan belongs
 -- to the instance. Each connection of the instance uses it until the instance
@@ -197,6 +205,11 @@ registerMultiFileFunction = registerMultiFileFunctionOn . extensionTarget
 createTableFunction :: (FromRow params, TypedRow params, TypedRow row) => Extension -> Text -> [Text] -> (params -> IO [row]) -> IO ()
 createTableFunction = createTableFunctionOn . extensionTarget
 
+-- | Register a typed table in-out function with the loading DuckDB host. The
+-- rules of 'Database.DuckDB.Simple.Function.createTableInOutFunction' apply.
+createTableInOutFunction :: (FromRow input, TypedRow row) => Extension -> Text -> [Text] -> (input -> IO [row]) -> IO ()
+createTableInOutFunction = createTableInOutFunctionOn . extensionTarget
+
 -- | Register an aggregate function with the loading DuckDB host. The rules of
 -- 'Database.DuckDB.Simple.Function.createAggregate' apply. SQL type declarations
 -- resolve on the loading host. Result encoders use an instance factory
@@ -215,8 +228,8 @@ registerMacroFunction :: Extension -> Text -> MacroFunctionType -> [FunctionPara
 registerMacroFunction extension@(Extension _ context) name kind parameters body =
   withContextFactory context \factory ->
     registerMacroFunctionWith (extensionTarget extension) kind \function -> do
-      withIdentifier name (checked . c_duckdb_v2_macro_function_set_name function)
-      withText body (checked . c_duckdb_v2_macro_function_set_body function)
+      withText name (\text textLength -> checked (c_duckdb_v2_macro_function_set_name function text textLength))
+      withText body (\text textLength -> checked (c_duckdb_v2_macro_function_set_body function text textLength))
       signature <- output (c_duckdb_v2_macro_function_get_signature function)
       configureFunctionSignature factory (FunctionSignature parameters Nothing) signature
 

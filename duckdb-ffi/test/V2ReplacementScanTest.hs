@@ -11,11 +11,10 @@ import Data.Int (Int64)
 import Data.List (isInfixOf)
 import Database.DuckDB.FFI.V2
 import Foreign.C.ConstPtr (ConstPtr (..))
-import Foreign.Marshal.Alloc (alloca, allocaBytes)
+import Foreign.Marshal.Alloc (allocaBytes)
 import Foreign.Marshal.Array (withArray)
 import Foreign.Marshal.Utils (with)
 import Foreign.Ptr (freeHaskellFunPtr, nullPtr)
-import Foreign.Storable (Storable (..))
 import GHC.Records (getField)
 import HsBindgen.Runtime.Prelude (toFunPtr)
 import Test.Tasty (TestTree, testGroup)
@@ -26,13 +25,14 @@ import V2Test (
   checked,
   failOnPurpose,
   output,
+  outputView,
   readIntegers,
-  readView,
   statementError,
   statementFails,
   withConnection,
   withFactory,
   withHandle,
+  withNames,
   withResult,
   withType,
   withView,
@@ -51,14 +51,12 @@ tests =
 objectName :: DuckDBV2QnameHandle -> IO String
 objectName name = do
   count <- output (c_duckdb_v2_qname_get_part_count name)
-  alloca $ \part -> do
-    checked (c_duckdb_v2_qname_get_part name (count - 1) part)
-    peek part >>= readView . coerce
+  outputView (c_duckdb_v2_qname_get_part name (count - 1))
 
 -- | Claim the reference as a call of the table function with this name.
 setFunction :: DuckDBV2ReplacementScanInfoHandle -> String -> IO ()
-setFunction info text = withView text $ \view ->
-  withHandle (c_duckdb_v2_qname_parse view) c_duckdb_v2_qname_destroy $ \name ->
+setFunction info text = withView text $ \view viewLen ->
+  withHandle (c_duckdb_v2_qname_parse view viewLen) c_duckdb_v2_qname_destroy $ \name ->
     checked (c_duckdb_v2_replacement_scan_set_function_name info name)
 
 -- | Add a positional BIGINT argument to the claimed function call.
@@ -91,26 +89,26 @@ testReplacementScan = do
               mapM_ (addArgument factory info) [2, 11, 3]
               setFunction info "range"
               -- A claim through a different form fails, and the function claim stays.
-              refused "a collection after a function name" (c_duckdb_v2_replacement_scan_set_collection info collection (coerce nullPtr) 0)
-              withView "v2_alias" $ \alias -> checked (c_duckdb_v2_replacement_scan_set_alias info (coerce alias))
+              refused
+                "a collection after a function name"
+                (c_duckdb_v2_replacement_scan_set_collection info collection (coerce nullPtr) (coerce nullPtr) 0)
+              withView "v2_alias" $ \alias aliasLen -> checked (c_duckdb_v2_replacement_scan_set_alias info alias aliasLen)
             "v2_repeat" -> do
-              let addRows call = withView "num_rows" $ \parameter -> withHandle (c_duckdb_v2_value_create_bigint factory 3) c_duckdb_v2_value_destroy $ \value ->
-                    call (c_duckdb_v2_replacement_scan_add_named_argument info (coerce parameter) value)
+              let addRows call = withView "num_rows" $ \parameter parameterLen -> withHandle (c_duckdb_v2_value_create_bigint factory 3) c_duckdb_v2_value_destroy $ \value ->
+                    call (c_duckdb_v2_replacement_scan_add_named_argument info parameter parameterLen value)
               addRows (refused "a named argument before the function name")
               setFunction info "repeat_row"
               addArgument factory info 7
               addRows checked
             "v2_named" -> do
               -- With column names, the name count must equal the column count, and no name may be empty.
-              withView "amount" $ \amount -> withView "extra" $ \extra -> do
-                names <- mapM (fmap DuckDBV2IdentifierT . peek . coerce) [amount, extra]
-                withArray names $ \columns ->
-                  refused "two names for one column" (c_duckdb_v2_replacement_scan_set_collection info collection (ConstPtr columns) 2)
-              withView "" $ \column -> refused "an empty column name" (c_duckdb_v2_replacement_scan_set_collection info collection (coerce column) 1)
-              withView "amount" $ \column -> checked (c_duckdb_v2_replacement_scan_set_collection info collection (coerce column) 1)
+              withNames ["amount", "extra"] $ \columns lens ->
+                refused "two names for one column" (c_duckdb_v2_replacement_scan_set_collection info collection columns lens 2)
+              withNames [""] $ \column lens -> refused "an empty column name" (c_duckdb_v2_replacement_scan_set_collection info collection column lens 1)
+              withNames ["amount"] $ \column lens -> checked (c_duckdb_v2_replacement_scan_set_collection info collection column lens 1)
             "v2_default" -> do
-              checked (c_duckdb_v2_replacement_scan_set_collection info collection (coerce nullPtr) 0)
-              withView "range" $ \text -> withHandle (c_duckdb_v2_qname_parse text) c_duckdb_v2_qname_destroy $ \function ->
+              checked (c_duckdb_v2_replacement_scan_set_collection info collection (coerce nullPtr) (coerce nullPtr) 0)
+              withView "range" $ \text textLen -> withHandle (c_duckdb_v2_qname_parse text textLen) c_duckdb_v2_qname_destroy $ \function ->
                 refused "a function name after a collection" (c_duckdb_v2_replacement_scan_set_function_name info function)
             -- The scan does not resolve the name, so the claim succeeds and the statement fails later.
             "v2_unknown" -> setFunction info "v2_absent_function"

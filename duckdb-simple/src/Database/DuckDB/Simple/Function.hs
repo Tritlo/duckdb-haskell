@@ -58,10 +58,12 @@ module Database.DuckDB.Simple.Function (
   LogicalTypeId (..),
   createFunction,
   createFunctionWithState,
+  createCollation,
   deleteFunction,
   TypeDeclaration (..),
   TypedRow,
   createTableFunction,
+  createTableInOutFunction,
   Aggregate (..),
   createAggregate,
 ) where
@@ -76,6 +78,7 @@ import Database.DuckDB.Simple.Function.Internal (
   Function (..),
   FunctionResult,
   ScalarValue,
+  createCollationOn,
   createFunctionOn,
   createFunctionWithStateOn,
  )
@@ -87,7 +90,7 @@ import Database.DuckDB.Simple.Internal (
 import Database.DuckDB.Simple.Native
 import Database.DuckDB.Simple.Typed (TypedRow)
 import Database.DuckDB.Simple.Typed.Aggregate (Aggregate (..), createAggregateOn)
-import Database.DuckDB.Simple.Typed.Table (createTableFunctionOn)
+import Database.DuckDB.Simple.Typed.Table (createTableFunctionOn, createTableInOutFunctionOn)
 import Database.DuckDB.Simple.V2.Registration (TypeDeclaration (..))
 
 -- | Register a Haskell function under the supplied name.
@@ -119,6 +122,20 @@ createFunction conn = createFunctionOn (ConnectionTarget conn)
 -- arguments have the rules of 'createFunction'.
 createFunctionWithState :: (Function f) => Connection -> Text -> IO s -> (s -> f) -> IO ()
 createFunctionWithState conn = createFunctionWithStateOn (ConnectionTarget conn)
+
+-- | Register a collation. @COLLATE name@ then compares and sorts text by the
+-- result of the function: two texts are equal when the function gives the same
+-- result for them. The function does not run for NULL, which stays NULL. The
+-- third argument tells whether the collation is
+-- combinable: a combinable collation can follow another collation, as in
+-- @COLLATE nfc.name@. A collation is a scalar function in the schema
+-- @collations@ of the system catalog, so a query can also call it as
+-- @collations.name(text)@.
+--
+-- > createCollation conn "haskell_ci" False Text.toLower
+-- > query_ conn "SELECT 'ABC' COLLATE haskell_ci = 'abc'" -- [Only True]
+createCollation :: Connection -> Text -> Bool -> (Text -> Text) -> IO ()
+createCollation conn = createCollationOn (ConnectionTarget conn)
 
 -- | Register a table function. The function gives the rows of one scan as a
 -- list. The list of names gives the names of the result columns. 'TypedRow' of
@@ -163,6 +180,18 @@ createFunctionWithState conn = createFunctionWithStateOn (ConnectionTarget conn)
 -- >     pure [(n, n * n) | n <- [0 .. count - 1 :: Int64]]
 createTableFunction :: (FromRow params, TypedRow params, TypedRow row) => Connection -> Text -> [Text] -> (params -> IO [row]) -> IO ()
 createTableFunction conn = createTableFunctionOn (ConnectionTarget conn)
+
+-- | Register a table in-out function. It takes a table, written as a subquery,
+-- and gives result rows for each row of the table:
+--
+-- > createTableInOutFunction conn "haskell_repeat" ["word"] \(word, times) ->
+-- >     pure (replicate times (Only (word :: Text)))
+-- > query_ conn "SELECT word FROM haskell_repeat((SELECT 'a', 2))" -- [Only "a", Only "a"]
+--
+-- 'FromRow' of @input@ converts each row of the table, by position. The rules
+-- of 'createTableFunction' for the result columns apply.
+createTableInOutFunction :: (FromRow input, TypedRow row) => Connection -> Text -> [Text] -> (input -> IO [row]) -> IO ()
+createTableInOutFunction conn = createTableInOutFunctionOn (ConnectionTarget conn)
 
 -- | Register an aggregate function. The function folds the rows of each group
 -- into a state.
@@ -239,8 +268,8 @@ deleteFunction conn name = do
 -- | Parse a qualified function name with @duckdb_v2_qname_parse@, and quote
 -- each part with 'quoteIdentifier'.
 qualifyIdentifier :: Text -> IO Text
-qualifyIdentifier name = withText name \text ->
-  bracket (output (c_duckdb_v2_qname_parse text)) (destroy c_duckdb_v2_qname_destroy) \qname -> do
+qualifyIdentifier name = withText name \text textLength ->
+  bracket (output (c_duckdb_v2_qname_parse text textLength)) (destroy c_duckdb_v2_qname_destroy) \qname -> do
     count <- output (c_duckdb_v2_qname_get_part_count qname)
-    parts <- forM (indices count) \index -> output (c_duckdb_v2_qname_get_part qname index) >>= readIdentifier
+    parts <- forM (indices count) \index -> outputText (c_duckdb_v2_qname_get_part qname index)
     pure (Text.intercalate "." (map quoteIdentifier parts))

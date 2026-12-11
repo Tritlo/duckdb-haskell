@@ -2,11 +2,14 @@
 
 -- |
 -- Module      : Database.DuckDB.Simple.Geometry
--- Description : Raw geometry values and conversion to 'G.Geometry' from @geometry-simple@.
+-- Description : Raw geometry and geography values and conversion to 'G.Geometry' from @geometry-simple@.
 module Database.DuckDB.Simple.Geometry (
   RawGeometry (..),
   fromRawGeometry,
   toRawGeometry,
+  RawGeography (..),
+  fromRawGeography,
+  toRawGeography,
 ) where
 
 import Data.ByteString (ByteString)
@@ -51,3 +54,35 @@ fromRawGeometry = decodeWKB . rawGeometryWKB
 -- that the pinned native API rejects during import.
 toRawGeometry :: G.Geometry -> Either String RawGeometry
 toRawGeometry shape = (`RawGeometry` Nothing) <$> encodeWKB shape
+
+-- | ISO WKB bytes of a GEOGRAPHY value, with an optional CRS definition. The X
+-- coordinate is the longitude and the Y coordinate is the latitude, in degrees
+-- on a sphere. DuckDB requires the longitude in [-180, 180] and the latitude in
+-- [-90, 90]. A parameter with a value outside these ranges raises an
+-- @SQLError@ of the type @ErrorInputInvalid@.
+-- Reading this type copies the bytes without decoding the coordinates.
+-- A parameter of this type binds as a GEOGRAPHY value with the CRS
+-- 'rawGeographyCRS'. The CRS rules of t'RawGeometry' apply to GEOGRAPHY in the
+-- same way. A STRUCT, TUPLE, or UNION parameter binds a @FieldGeography@ value
+-- with its CRS. A VARIANT parameter binds one only when it has no CRS. A
+-- @SizedArray@, a list, or a typed row cannot hold this type. See
+-- Note [Raw GEOMETRY parameters] in "Database.DuckDB.Simple.ToField".
+-- A GEOGRAPHY column does not read as t'RawGeometry', and a GEOMETRY column
+-- does not read as this type. Write @c::GEOMETRY@ or @c::GEOGRAPHY@ in SQL.
+-- Derived equality compares the bytes and CRS, not spatial equivalence.
+data RawGeography = RawGeography
+  { rawGeographyWKB :: ByteString
+  , rawGeographyCRS :: Maybe Text
+  }
+  deriving (Eq, Show, Read)
+
+-- | Decode owned WKB with the standalone codec, as 'fromRawGeometry' does. The
+-- shape does not store CRS metadata.
+fromRawGeography :: RawGeography -> Either String G.Geometry
+fromRawGeography = decodeWKB . rawGeographyWKB
+
+-- | Encode a shape as ISO WKB with no CRS, as 'toRawGeometry' does. The
+-- function does not check the longitude and latitude ranges. DuckDB checks them
+-- when the value binds.
+toRawGeography :: G.Geometry -> Either String RawGeography
+toRawGeography shape = (`RawGeography` Nothing) <$> encodeWKB shape

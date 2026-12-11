@@ -59,7 +59,7 @@ registerPragmaFunctionOn target name parameters callback = do
     registerPragmaFunctionWith
       target
       ( \function -> do
-          withIdentifier name (checked . c_duckdb_v2_pragma_function_set_name function)
+          withText name (\text textLength -> checked (c_duckdb_v2_pragma_function_set_name function text textLength))
           signature <- output (c_duckdb_v2_pragma_function_get_signature function)
           configureFunctionSignature factory (FunctionSignature parameters Nothing) signature
       )
@@ -78,7 +78,7 @@ registerPragmaFunctionOn target name parameters callback = do
 -- >   Pragma.registerPragmaFunctionWith
 -- >     (R.ConnectionTarget connection)
 -- >     ( \function -> do
--- >         R.withIdentifier "managed_exec" (R.checked . c_duckdb_v2_pragma_function_set_name function)
+-- >         R.withText "managed_exec" (\text textLength -> R.checked (c_duckdb_v2_pragma_function_set_name function text textLength))
 -- >         docs <- R.output (c_duckdb_v2_pragma_function_get_docs function)
 -- >         Docs.setFunctionDocs docs Docs.defaultFunctionDocs{Docs.functionDescription = Just "Count calls."}
 -- >     )
@@ -104,7 +104,7 @@ registerPragmaFunctionWith target configure callback =
                 ( DuckDBV2PragmaFunctionQueryCallbackFn_Aux \info result context err ->
                     runCallback err do
                       sql <- action info context
-                      withText sql (checked . c_duckdb_v2_pragma_function_query_set_query result)
+                      withText sql (\text textLength -> checked (c_duckdb_v2_pragma_function_query_set_query result text textLength))
                 )
                 (c_duckdb_v2_pragma_function_set_query_callback function)
             ExecPragma action ->

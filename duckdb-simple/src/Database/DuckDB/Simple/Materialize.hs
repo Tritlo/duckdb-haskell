@@ -11,9 +11,8 @@ module Database.DuckDB.Simple.Materialize (
   VectorReader,
   FallbackReaders (..),
   rejectRows,
-  prepareVariantReader,
-  readCallbackVariant,
-  readInstanceVariant,
+  readVariant,
+  fallbackReaders,
   createHelperInstance,
   ReadFactory (..),
   callbackReadFactory,
@@ -38,7 +37,9 @@ import qualified Data.Text as Text
 import Data.Void (Void)
 import Data.Word (Word16, Word32, Word64, Word8)
 import Database.DuckDB.Simple.Element (
+  chunkDecodeBlob,
   chunkIsRowValid,
+  decodeBigNum,
   decodeElement,
   duckDBHugeIntToInteger,
   vectorElementType,
@@ -47,6 +48,7 @@ import Database.DuckDB.Simple.Element (
 import Database.DuckDB.Simple.FromField (
   DecimalValue (..),
   FieldValue (..),
+  RawGeography (..),
   RawGeometry (..),
  )
 import Database.DuckDB.Simple.LogicalRep (
@@ -61,9 +63,8 @@ import Database.DuckDB.Simple.LogicalRep (
  )
 import Database.DuckDB.Simple.Native
 import Database.DuckDB.Simple.V2.LogicalRep (logicalTypeToBaseRep, logicalTypeToRep)
-import qualified Database.DuckDB.Simple.VariantCodec as VariantCodec
+import Database.DuckDB.Simple.Variant (variantObject)
 import Foreign.C.ConstPtr (ConstPtr (..))
-import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (Storable (..), peekElemOff)
 import GHC.Records (getField)
@@ -71,10 +72,9 @@ import GHC.Records (getField)
 -- | Prepare a reader for the rows of a vector. The reader must not outlive the vector.
 type VectorReader = DuckDBV2VectorHandle -> IO (Int -> IO FieldValue)
 
--- | Readers that need state outside the vector. Type metadata needs a factory,
--- VARIANT needs a helper connection, and GEOMETRY needs a factory for casts.
--- See Note [Type trees]. For VARIANT, see Note [VARIANT decoding] in
--- "Database.DuckDB.Simple.VariantCodec".
+-- | Readers that need state outside the vector. Type metadata and VARIANT
+-- need a factory, and GEOMETRY and GEOGRAPHY need a factory for casts. See
+-- Note [Type trees] and Note [VARIANT decoding].
 data FallbackReaders = FallbackReaders
   { typeReader :: DuckDBV2LogicalTypeHandle -> IO LogicalTypeRep
   , variantReader :: VectorReader
@@ -96,56 +96,67 @@ rejectRows raise vector = pure \row ->
     isNull <- output (c_duckdb_v2_value_is_null value)
     if isNull /= 0 then pure FieldNull else raise
 
--- | Copy VARIANT rows before releasing the borrowed helper connection. The
--- state belongs to that connection. The decoder reads logical rows. See
--- Note [Vector flatten] and Note [VARIANT decoding] in
--- "Database.DuckDB.Simple.VariantCodec".
-prepareVariantReader :: VariantCodec.VariantState -> VectorReader
-prepareVariantReader =
-  VariantCodec.prepareVariantDecoder
-    (materializeValue noVariant . InstanceFactory)
-    ( \factory vector ->
-        prepareVectorReader (FallbackReaders (logicalTypeToRep factory) noVariant (prepareGeometryReader (InstanceFactory factory))) vector
-          >>= ($ 0)
-    )
-  where
-    noVariant = rejectRows (throwInternalError (Text.pack "expected a value without VARIANT"))
+{- Note [VARIANT decoding]
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+The reader copies each VARIANT row of a vector to a FieldValue with the native
+type of the stored value. It reads the row with duckdb_v2_vector_get_value and
+gives the VARIANT value to duckdb_v2_value_variant_to_value. That function
+gives the stored value with its own type. materializeValue then copies that
+value like a value of any other type.
 
-{- Note [VARIANT reads inside callbacks]
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-The VARIANT decoder runs SQL. A callback cannot run it on the executing
-connection. Even a new connection to the host instance can need a lock that
-the caller holds, for example during SET GLOBAL. An extension has no host
-instance handle at all.
+The function gives an object as a STRUCT whose fields have their own types,
+and a list of values of one type as a LIST of that type. DuckDB 2.1 gives an
+object with one key, the empty key, as a MAP from VARCHAR. A VARIANT holds no
+MAP, so variantForm reads such a MAP as an object too. A list of values of
+different types is a LIST of VARIANT, and the reader converts each element in
+turn. The keys of a STRUCT keep the order of DuckDB, which sorts them by their
+UTF-8 bytes. A field name can be empty or contain NUL.
 
-The decoder uses an instance with only built-in types, casts and system
-functions. A scalar or aggregate registration opens its instance on demand.
-Each vector uses a separate connection on that instance. Other typed
-callbacks, including extension COPY TO, open a private instance for each
-VARIANT vector. The decoder copies the rows before it closes the connection.
-See Note [Function argument readers] in "Database.DuckDB.Simple.Typed"
-and Note [VARIANT decoding] in "Database.DuckDB.Simple.VariantCodec".
+The payload of a t'Database.DuckDB.Simple.Variant.Variant' gives an object the
+form of 'variantObject': each field has the type VARIANT. A VARIANT holds no
+STRUCT that is not an object, so variantForm gives each STRUCT of the payload
+that form, at any depth.
+
+DuckDB 2.1 converts a VARIANT of at most 127 nested levels below its root, and
+it raises an Invalid Input Error for a deeper value.
+
+The reader needs only a factory, for the vector that materializeValue makes.
+It runs no SQL, so it can run inside a callback and while a stream keeps a
+result open on the connection.
 -}
 
--- | Decode a callback's VARIANT vector independently of the invoking database.
-readCallbackVariant :: VectorReader
-readCallbackVariant vector =
-  bracket (output c_duckdb_v2_environment_create) (destroy c_duckdb_v2_environment_destroy) \env ->
-    bracket (createHelperInstance env) (destroy c_duckdb_v2_instance_destroy) (`readInstanceVariant` vector)
+-- | Read VARIANT rows. See Note [VARIANT decoding].
+readVariant :: ReadFactory -> VectorReader
+readVariant factory vector = pure \row ->
+  bracket (output (c_duckdb_v2_vector_get_value vector (fromIntegral row))) destroyValue \variant -> do
+    isNull <- output (c_duckdb_v2_value_is_null variant)
+    if isNull /= 0
+      then pure FieldNull
+      else bracket (output (c_duckdb_v2_value_variant_to_value variant)) destroyValue (fmap variantForm . materializeValue factory)
 
--- | Copy a VARIANT vector through a temporary connection on the supplied instance.
-readInstanceVariant :: DuckDBV2InstanceHandle -> VectorReader
-readInstanceVariant instance_ vector =
-  bracket (output (c_duckdb_v2_connection_create instance_)) (destroy c_duckdb_v2_connection_destroy) \helper ->
-    withInstanceFactory instance_ \factory ->
-      bracket (VariantCodec.newVariantState helper factory) VariantCodec.destroyVariantState (`prepareVariantReader` vector)
+-- | Give each object of a VARIANT payload the form of a VARIANT object. See
+-- Note [VARIANT decoding].
+variantForm :: FieldValue -> FieldValue
+variantForm = \case
+  FieldStruct StructValue{structValueFields} ->
+    variantObject [(structFieldName field, variantForm (structFieldValue field)) | field <- elems structValueFields]
+  FieldMap entries | Just keys <- mapM (textKey . fst) entries -> variantObject (zip keys (map (variantForm . snd) entries))
+  FieldList values -> FieldList (map variantForm values)
+  value -> value
+  where
+    textKey (FieldText key) = Just key
+    textKey _ = Nothing
+
+-- | The readers of a factory. See Note [User casts and the casts of the library].
+fallbackReaders :: ReadFactory -> FallbackReaders
+fallbackReaders factory = FallbackReaders (logicalTypeToRep (readFactoryHandle factory)) (readVariant factory) (prepareGeometryReader factory)
 
 -- | Create an instance for synchronous metadata work, without background workers.
 createHelperInstance :: DuckDBV2EnvironmentHandle -> IO DuckDBV2InstanceHandle
 createHelperInstance env =
-  withTextArray (map Text.pack ["threads", "async_threads"]) \names ->
-    withTextArray (map Text.pack ["1", "0"]) \values ->
-      output (c_duckdb_v2_instance_create_with_options env (ConstPtr names) (ConstPtr values) 2)
+  withTextArray (map Text.pack ["threads", "async_threads"]) \names namesLengths ->
+    withTextArray (map Text.pack ["1", "0"]) \values valuesLengths ->
+      output (c_duckdb_v2_instance_create_with_options env names namesLengths values valuesLengths 2)
 
 -- | The factory of a read, and its kind. The kind decides how
 -- 'prepareGeometryReader' casts GEOMETRY to BLOB. See
@@ -169,16 +180,14 @@ readFactoryHandle (InstanceFactory factory) = factory
 readFactoryHandle (ContextFactory factory) = factory
 
 -- | Copy one value through an owned vector. The caller retains the factory owner.
--- The first argument reads VARIANT. 'prepareGeometryReader' reads GEOMETRY with
--- the factory.
-materializeValue :: VectorReader -> ReadFactory -> DuckDBV2ValueHandle -> IO FieldValue
-materializeValue readVariant factory value =
+-- 'readVariant' and 'prepareGeometryReader' read VARIANT and GEOMETRY with the factory.
+materializeValue :: ReadFactory -> DuckDBV2ValueHandle -> IO FieldValue
+materializeValue factory value =
   bracket (output (c_duckdb_v2_value_get_logical_type value)) (destroy c_duckdb_v2_logical_type_destroy) \logical ->
     withOwnedVector (readFactoryHandle factory) logical \vector -> do
       checked (c_duckdb_v2_vector_set_size vector 1)
       checked (c_duckdb_v2_vector_set_value vector 0 value)
-      prepareVectorReader (FallbackReaders (logicalTypeToRep (readFactoryHandle factory)) readVariant (prepareGeometryReader factory)) vector
-        >>= ($ 0)
+      prepareVectorReader (fallbackReaders factory) vector >>= ($ 0)
 
 {- Note [Type trees]
 ~~~~~~~~~~~~~~~~~~~~
@@ -364,6 +373,7 @@ prepareValueReader
 prepareValueReader readers tree labels dtype vector dataPtr validity = case dtype of
   DuckDBV2LogicalTypeIdVariant -> variantReader readers vector
   DuckDBV2LogicalTypeIdGeometry -> geometryReader readers vector
+  DuckDBV2LogicalTypeIdGeography -> geometryReader readers vector
   DuckDBV2LogicalTypeIdType ->
     pure $ whenValid FieldType \row ->
       bracket (output (c_duckdb_v2_vector_get_value vector (fromIntegral row))) destroyValue \value ->
@@ -404,9 +414,9 @@ prepareValueReader readers tree labels dtype vector dataPtr validity = case dtyp
       IntMap.lookup (fromIntegral index) <$> readIORef cache >>= \case
         Just text -> pure text
         Nothing -> do
-          text <- withVectorType vector \logical -> alloca \nameSlot ->
-            bracket (output (c_duckdb_v2_logical_type_get_param logical (fromIntegral index) nameSlot)) destroyValue \value ->
-              output (c_duckdb_v2_value_get_varchar value) >>= readText
+          text <- withVectorType vector \logical ->
+            bracket (logicalTypeParameter logical (fromIntegral index)) destroyValue \value ->
+              outputText (c_duckdb_v2_value_get_varchar value)
           modifyIORef' cache (IntMap.insert (fromIntegral index) text)
           pure text
     -- See Note [Vector memory layouts] in "Database.DuckDB.Simple.Element".
@@ -417,7 +427,7 @@ prepareValueReader readers tree labels dtype vector dataPtr validity = case dtyp
 {- Note [User casts and the casts of the library]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 A cast that a user registers is a cast function of each connection of the
-database, also of the helper connection of the VARIANT codec. DuckDB uses a
+database. DuckDB uses a
 registered cast in place of the built-in cast for the same pair of types. The
 header says: "A connection's or callback's factory casts with that client's
 cast functions and settings". It also says that the factory of an instance
@@ -426,7 +436,8 @@ cast functions and settings". It also says that the factory of an instance
 The library runs casts of DuckDB for its own work. A user cast does not change
 their result:
 
-- Reads. prepareGeometryReader casts a GEOMETRY vector to BLOB. A result, the
+- Reads. prepareGeometryReader casts a GEOMETRY or GEOGRAPHY vector to BLOB.
+  The rules of this item for GEOMETRY also apply to GEOGRAPHY. A result, the
   value of an option (getConfigValue), and the default value of an option
   (getConfigDefaultValue) read a GEOMETRY value with the factory of the
   instance, and so does queryMetrics. Callbacks registered on a connection
@@ -441,24 +452,24 @@ their result:
   its callback reads a GEOMETRY argument.
   TODO: When V2 exposes WKB directly, copy it from the input vector and
   remove the intermediate BLOB cast.
-- withObjectChildren and withCast cast VARIANT values to the types of their
-  payloads ("Database.DuckDB.Simple.VariantCodec"). The codec also reads a
-  GEOMETRY payload. It uses the factory of the instance of its helper
-  connection (variantCasts).
-- Values. rawGeometryDuckValue casts BLOB to GEOMETRY, the ToDuckValue instance
-  of Geometry casts VARCHAR to GEOMETRY, enumDuckValue casts VARCHAR to ENUM,
-  and variantDuckValue casts its payload to VARIANT
+- readVariant converts a VARIANT value with duckdb_v2_value_variant_to_value,
+  which runs no cast. It reads a GEOMETRY payload with the factory of the read.
+- Values. rawGeometryDuckValue and rawGeographyDuckValue cast BLOB to GEOMETRY
+  and GEOGRAPHY, the ToDuckValue instance of Geometry casts VARCHAR to
+  GEOMETRY, enumDuckValue casts VARCHAR to ENUM, and variantDuckValue casts its
+  payload to VARIANT
   ("Database.DuckDB.Simple.ToField"). defaultCast writes each value to a
   one-row vector of the target type and reads it back. vector_set_value uses
   "the non-strict default cast". This is the documented cell writer for
-  GEOMETRY and VARIANT, which have no committed view layout. For ENUM, it avoids
+  GEOMETRY, GEOGRAPHY, and VARIANT, which have no committed view layout. For ENUM, it avoids
   value_cast, which includes registered casts. A VARCHAR-to-ENUM user cast
   must not change the label of a FieldEnum. The factory resolves the target
-  type. Only a connection or callback factory can construct a GEOMETRY
-  type with a CRS. See Note [Raw GEOMETRY parameters] in
+  type. Only a connection or callback factory can construct a GEOMETRY or
+  GEOGRAPHY type with a CRS. See Note [Raw GEOMETRY parameters] in
   "Database.DuckDB.Simple.ToField". UNION values use a vector to preserve the
   explicit member tag. See Note [UNION values] in that module.
-- The bind-time CRS query passes a BLOB literal to ST_GeomFromWKB and binds
+- The bind-time CRS query passes a BLOB literal to ST_GeomFromWKB or
+  ST_GeogFromWKB and binds
   the label as VARCHAR. It needs no user cast. See Note [Bind-time CRS types] in
   "Database.DuckDB.Simple.V2.LogicalRep".
 
@@ -471,8 +482,9 @@ the same pair changes their result:
   The library does not choose them.
 -}
 
--- | Copy the WKB bytes and CRS of every GEOMETRY row in a vector. GEOMETRY has
--- no committed vector layout, so a cast to BLOB reads the rows. The reader takes
+-- | Copy the WKB bytes and CRS of every GEOMETRY or GEOGRAPHY row in a vector.
+-- A GEOGRAPHY row gives 'FieldGeography'. These types have no committed vector
+-- layout, so a cast to BLOB reads the rows. The reader takes
 -- logical rows. See Note [Vector flatten]. With the factory of an instance, one
 -- native cast casts the vector. With the factory of a context, the default cast
 -- of 'withDefaultCastVector' casts each row. See
@@ -480,9 +492,10 @@ the same pair changes their result:
 prepareGeometryReader :: ReadFactory -> DuckDBV2VectorHandle -> IO (Int -> IO FieldValue)
 prepareGeometryReader readFactory vector = do
   -- See Note [Type aliases] in "Database.DuckDB.Simple.LogicalRep".
-  crs <-
+  field <-
     withVectorType vector logicalTypeToBaseRep >>= \case
-      LogicalTypeGeometry value -> pure value
+      LogicalTypeGeometry crs -> pure (FieldGeometry . (`RawGeometry` crs))
+      LogicalTypeGeography crs -> pure (FieldGeography . (`RawGeography` crs))
       _ -> throwInternalError (Text.pack "invalid GEOMETRY type")
   size <- output (c_duckdb_v2_vector_get_size vector)
   let count = fromIntegral size
@@ -493,7 +506,9 @@ prepareGeometryReader readFactory vector = do
         forM [0 .. count - 1] readBlob
   blobs <-
     bracket
-      (output (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBlob (ConstPtr nullPtr) (ConstPtr nullPtr) 0))
+      ( output
+          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBlob (ConstPtr nullPtr) (ConstPtr nullPtr) (ConstPtr nullPtr) 0)
+      )
       destroyLogicalType
       \blob -> case readFactory of
         InstanceFactory _ -> withOwnedVector factory blob \target -> do
@@ -508,14 +523,16 @@ prepareGeometryReader readFactory vector = do
             readBlobs
   let rows = listArray (0, count - 1) blobs :: Array Int FieldValue
   pure \row -> case rows ! row of
-    FieldBlob bytes -> pure (FieldGeometry (RawGeometry bytes crs))
+    FieldBlob bytes -> pure (field bytes)
     FieldNull -> pure FieldNull
     _ -> throwInternalError (Text.pack "GEOMETRY cast did not produce a BLOB")
 
--- | Read a DECIMAL. DuckDB stores it in the smallest integer type for its width.
--- See Note [Vector memory layouts] in "Database.DuckDB.Simple.Element".
-decimalStorage :: Ptr Void -> Word8 -> Int -> IO Integer
+-- | Read a DECIMAL. DuckDB stores it in the smallest integer type for its
+-- width, and a DECIMAL wider than 38 digits as a BIGNUM. See
+-- Note [Vector memory layouts] in "Database.DuckDB.Simple.Element".
+decimalStorage :: Ptr Void -> Word32 -> Int -> IO Integer
 decimalStorage dataPtr width rowIdx
+  | width > 38 = chunkDecodeBlob dataPtr (fromIntegral rowIdx) >>= decodeBigNum
   | width <= 4 = toInteger <$> peekElemOff (castPtr dataPtr :: Ptr Int16) rowIdx
   | width <= 9 = toInteger <$> peekElemOff (castPtr dataPtr :: Ptr Int32) rowIdx
   | width <= 18 = toInteger <$> peekElemOff (castPtr dataPtr :: Ptr Int64) rowIdx
@@ -537,8 +554,8 @@ enumStorage dataPtr count rowIdx
 -- See Note [Constant stack at safe calls] in "Database.DuckDB.Simple.Native".
 prepareArrayDecoder :: FallbackReaders -> TypeTree -> EnumLabels -> DuckDBV2VectorHandle -> IO (Int -> IO (Array Int FieldValue))
 prepareArrayDecoder readers tree labels vector = do
-  size <- withVectorType vector \logical -> alloca \name ->
-    bracket (output (c_duckdb_v2_logical_type_get_param logical 1 name)) destroyValue (output . c_duckdb_v2_value_get_bigint)
+  size <- withVectorType vector \logical ->
+    bracket (logicalTypeParameter logical 1) destroyValue (output . c_duckdb_v2_value_get_bigint)
   arraySize <- ensureWithinIntRange (Text.pack "array size") (fromIntegral size)
   readChild <- vectorChild vector 0 >>= prepareVectorReaderWith readers (elementTree tree) labels
   pure \rowIdx -> do

@@ -4,7 +4,6 @@ import Control.Exception (finally)
 import Control.Monad (forM_)
 import Data.Coerce (coerce)
 import Database.DuckDB.FFI.V2
-import Foreign.C.ConstPtr (ConstPtr (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (nullPtr)
 import Foreign.Storable (Storable (..))
@@ -31,13 +30,13 @@ testMacroObjects = withInstance $ \instanceHandle -> do
       function <- peek slot
       assertBool "the macro function is non-null" (function /= coerce nullPtr)
       -- A second call replaces the name and the body.
-      forM_ ["v2_first_name", "v2_macro"] $ \name -> withView name $ \view ->
-        checked (c_duckdb_v2_macro_function_set_name function (coerce view))
-      forM_ ["NULL", body] $ \text -> withView text $ \view -> checked (c_duckdb_v2_macro_function_set_body function view)
+      forM_ ["v2_first_name", "v2_macro"] $ \name -> withView name $ \view viewLen ->
+        checked (c_duckdb_v2_macro_function_set_name function view viewLen)
+      forM_ ["NULL", body] $ \text -> withView text $ \view viewLen -> checked (c_duckdb_v2_macro_function_set_body function view viewLen)
       signature <- output (c_duckdb_v2_macro_function_get_signature function)
       assertBool "the signature is non-null" (signature /= coerce nullPtr)
-      withType factory "BIGINT" $ \ty -> withView "x" $ \name ->
-        checked (c_duckdb_v2_function_signature_add_parameter signature (coerce name) ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+      withType factory "BIGINT" $ \ty -> withView "x" $ \name nameLen ->
+        checked (c_duckdb_v2_function_signature_add_parameter signature name nameLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
     peek slot >>= (@?= coerce nullPtr)
     -- A second destruction and the destruction of a null pointer do nothing.
     c_duckdb_v2_macro_function_destroy slot >>= (@?= DuckDBV2ErrorNone)

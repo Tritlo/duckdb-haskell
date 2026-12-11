@@ -4,18 +4,18 @@ import Control.Monad (forM_)
 import Data.Bits (shiftL, (.|.))
 import Data.Coerce (coerce)
 import Data.Int (Int16, Int32, Int64, Int8)
-import Data.Word (Word16, Word32, Word64, Word8)
+import Data.Word (Word16, Word32, Word64)
 import Database.DuckDB.FFI.V2
 import Foreign.C.ConstPtr (ConstPtr (..))
-import Foreign.C.Types (CBool (..), CDouble, CFloat)
+import Foreign.C.Types (CBool (..), CChar, CDouble, CFloat)
 import Foreign.Marshal.Alloc (alloca)
-import Foreign.Marshal.Array (peekArray)
 import Foreign.Marshal.Utils (with)
-import Foreign.Ptr (Ptr, castPtr, nullPtr)
+import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (Storable (..))
+import HsBindgen.Runtime.PtrConst (PtrConst)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
-import V2Test (output, readView, withBytes, withConnection, withFactory, withHandle, withView)
+import V2Test (output, outputBytes, outputView, withBytes, withConnection, withFactory, withHandle, withView)
 
 tests :: TestTree
 tests =
@@ -41,8 +41,15 @@ roundTrip factory create get payload =
 rejects :: (Storable a) => Get a -> DuckDBV2ValueHandle -> IO ()
 rejects get value = alloca $ \out -> get value out nullPtr >>= (@?= DuckDBV2ErrorInputInvalid)
 
+-- | Check that the string getter rejects the value with ERROR_INPUT_INVALID.
+rejectsView
+  :: (DuckDBV2ValueHandle -> Ptr (PtrConst CChar) -> Ptr DuckDBIdx -> Ptr DuckDBV2ErrorInfoHandle -> IO DuckDBV2Error)
+  -> DuckDBV2ValueHandle
+  -> IO ()
+rejectsView get value = alloca $ \out -> alloca $ \len -> get value out len nullPtr >>= (@?= DuckDBV2ErrorInputInvalid)
+
 -- | Read the backing integer, the width and the scale of a DECIMAL value.
-readDecimal :: DuckDBV2ValueHandle -> IO (DuckDBV2HugeintT, Word8, Word8)
+readDecimal :: DuckDBV2ValueHandle -> IO (DuckDBV2HugeintT, Word32, Word32)
 readDecimal value = alloca $ \width -> alloca $ \scale -> do
   integer <- output (\out -> c_duckdb_v2_value_get_decimal value out width scale)
   (,,) integer <$> peek width <*> peek scale
@@ -88,14 +95,13 @@ testRoundTrip = withConnection $ \conn -> withFactory conn $ \factory -> do
     )
     decimals
   let bytes = [0, 255, 1, 128, 0]
-  withBytes bytes $ \input ->
-    withHandle (c_duckdb_v2_value_create_blob factory input) c_duckdb_v2_value_destroy $ \value -> do
-      DuckDBV2Str ptr len <- output (c_duckdb_v2_value_get_blob value)
-      peekArray (fromIntegral len) (castPtr (unConstPtr ptr) :: Ptr Word8) >>= (@?= bytes)
+  withBytes bytes $ \input inputLen ->
+    withHandle (c_duckdb_v2_value_create_blob factory input inputLen) c_duckdb_v2_value_destroy $ \value -> do
+      outputBytes (c_duckdb_v2_value_get_blob value) >>= (@?= bytes)
 
 testConversion :: IO ()
 testConversion = withConnection $ \conn -> withFactory conn $ \factory -> do
-  withView "-300" $ \text -> withHandle (c_duckdb_v2_value_create_varchar factory text) c_duckdb_v2_value_destroy $ \value -> do
+  withView "-300" $ \text textLen -> withHandle (c_duckdb_v2_value_create_varchar factory text textLen) c_duckdb_v2_value_destroy $ \value -> do
     output (c_duckdb_v2_value_get_smallint value) >>= (@?= (-300))
     output (c_duckdb_v2_value_get_int value) >>= (@?= (-300))
     output (c_duckdb_v2_value_get_double value) >>= (@?= (-300))
@@ -103,7 +109,7 @@ testConversion = withConnection $ \conn -> withFactory conn $ \factory -> do
     alloca $ \out -> c_duckdb_v2_value_get_tinyint value out nullPtr >>= assertBool "-300 does not fit a TINYINT" . (/= DuckDBV2ErrorNone)
     alloca $ \out -> c_duckdb_v2_value_get_usmallint value out nullPtr >>= assertBool "-300 does not fit a USMALLINT" . (/= DuckDBV2ErrorNone)
     -- The VARCHAR getter does not convert, so it succeeds only while the value is still a VARCHAR.
-    output (c_duckdb_v2_value_get_varchar value) >>= readView >>= (@?= "-300")
+    outputView (c_duckdb_v2_value_get_varchar value) >>= (@?= "-300")
   withHandle (c_duckdb_v2_value_create_ubigint factory 70000) c_duckdb_v2_value_destroy $ \value -> do
     output (c_duckdb_v2_value_get_uint value) >>= (@?= 70000)
     output (c_duckdb_v2_value_get_bool value) >>= (@?= CBool 1)
@@ -120,7 +126,7 @@ testConversion = withConnection $ \conn -> withFactory conn $ \factory -> do
 testRejection :: IO ()
 testRejection = withConnection $ \conn -> withFactory conn $ \factory -> do
   withHandle
-    (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) 0)
+    (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
     c_duckdb_v2_logical_type_destroy
     $ \ty ->
       withHandle (c_duckdb_v2_value_create_null factory ty) c_duckdb_v2_value_destroy $ \value -> do
@@ -145,25 +151,25 @@ testRejection = withConnection $ \conn -> withFactory conn $ \factory -> do
           , rejects c_duckdb_v2_value_get_timestamp_ns
           , rejects c_duckdb_v2_value_get_timestamp_tz
           , rejects c_duckdb_v2_value_get_timestamp_tz_ns
-          , rejects c_duckdb_v2_value_get_blob
+          , rejectsView c_duckdb_v2_value_get_blob
           , rejects c_duckdb_v2_value_get_uuid
           , rejects c_duckdb_v2_value_get_bigint
-          , rejects c_duckdb_v2_value_get_varchar
+          , rejectsView c_duckdb_v2_value_get_varchar
           ]
         alloca $ \width -> alloca $ \scale -> alloca $ \out ->
           c_duckdb_v2_value_get_decimal value out width scale nullPtr >>= (@?= DuckDBV2ErrorInputInvalid)
-  withView "7" $ \text -> withHandle (c_duckdb_v2_value_create_varchar factory text) c_duckdb_v2_value_destroy $ \value ->
-    output (c_duckdb_v2_value_get_varchar value) >>= readView >>= (@?= "7")
+  withView "7" $ \text textLen -> withHandle (c_duckdb_v2_value_create_varchar factory text textLen) c_duckdb_v2_value_destroy $ \value ->
+    outputView (c_duckdb_v2_value_get_varchar value) >>= (@?= "7")
   -- BLOB, UUID and DECIMAL getters do not convert, so another type id is invalid.
   withHandle (c_duckdb_v2_value_create_bigint factory 7) c_duckdb_v2_value_destroy $ \value -> do
     output (c_duckdb_v2_value_get_bigint value) >>= (@?= 7)
-    rejects c_duckdb_v2_value_get_varchar value
-    rejects c_duckdb_v2_value_get_blob value
+    rejectsView c_duckdb_v2_value_get_varchar value
+    rejectsView c_duckdb_v2_value_get_blob value
     rejects c_duckdb_v2_value_get_uuid value
     alloca $ \width -> alloca $ \scale -> alloca $ \out ->
       c_duckdb_v2_value_get_decimal value out width scale nullPtr >>= (@?= DuckDBV2ErrorInputInvalid)
   -- The default cast set has no cast from BLOB to a number, a time or a timestamp.
-  withBytes [1, 2] $ \input -> withHandle (c_duckdb_v2_value_create_blob factory input) c_duckdb_v2_value_destroy $ \value ->
+  withBytes [1, 2] $ \input inputLen -> withHandle (c_duckdb_v2_value_create_blob factory input inputLen) c_duckdb_v2_value_destroy $ \value ->
     mapM_
       ($ value)
       [ rejects c_duckdb_v2_value_get_int
@@ -182,27 +188,33 @@ testCreationRejection = withConnection $ \conn -> withFactory conn $ \factory ->
   decimal 1 1 0 >>= (@?= DuckDBV2ErrorNone)
   decimal 1 0 0 >>= (@?= DuckDBV2ErrorInputInvalid)
   decimal 1 38 0 >>= (@?= DuckDBV2ErrorNone)
-  decimal 1 39 0 >>= (@?= DuckDBV2ErrorInputInvalid)
+  -- A width above 38 gives a wide decimal. The width has an upper bound, the max_decimal_width setting.
+  decimal 1 39 0 >>= (@?= DuckDBV2ErrorNone)
+  decimal 1 1000001 0 >>= (@?= DuckDBV2ErrorInputInvalid)
   decimal 1 4 4 >>= (@?= DuckDBV2ErrorNone)
   decimal 1 4 5 >>= (@?= DuckDBV2ErrorInputInvalid)
   -- A width of 18 selects 64-bit storage, and a width of 4 selects 16-bit storage.
-  decimal maxBound 18 0 >>= (@?= DuckDBV2ErrorNone)
+  decimal 999999999999999999 18 0 >>= (@?= DuckDBV2ErrorNone)
+  -- A value must fit in the width digits, so a 19-digit value is too wide for a width of 18.
+  decimal maxBound 18 0 >>= (@?= DuckDBV2ErrorInputInvalid)
   with (DuckDBV2HugeintT 0x8000000000000000 0) $ \ptr -> alloca $ \out -> do
     poke out (coerce nullPtr)
     code <- c_duckdb_v2_value_create_decimal factory (ConstPtr ptr) 18 0 out nullPtr
     c_duckdb_v2_value_destroy out >>= (@?= DuckDBV2ErrorNone)
     code @?= DuckDBV2ErrorInputInvalid
-  -- The header names ERROR_INPUT_INVALID for a value too wide for the storage tier. For the 16-bit and the 32-bit tier
-  -- DuckDB reports an internal error, so the test checks only that the call fails.
-  decimal 32767 4 0 >>= (@?= DuckDBV2ErrorNone)
-  decimal 32768 4 0 >>= \code -> assertBool ("a value too wide for 16 bits fails: " <> show code) (code /= DuckDBV2ErrorNone)
+  -- The header names ERROR_INPUT_INVALID for a value that does not fit in the width digits, for each storage tier.
+  decimal 9999 4 0 >>= (@?= DuckDBV2ErrorNone)
+  decimal 10000 4 0 >>= (@?= DuckDBV2ErrorInputInvalid)
   -- A NULL value and a TYPE value carry a type, and ANY has no physical layout.
-  let valueOf create typeId = withHandle (c_duckdb_v2_factory_create_type_from_id factory typeId (coerce nullPtr) (coerce nullPtr) 0) c_duckdb_v2_logical_type_destroy $ \ty ->
-        alloca $ \out -> do
-          poke out (coerce nullPtr)
-          code <- create factory ty out nullPtr
-          c_duckdb_v2_value_destroy out >>= (@?= DuckDBV2ErrorNone)
-          pure code
+  let valueOf create typeId = withHandle
+        (c_duckdb_v2_factory_create_type_from_id factory typeId (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
+        c_duckdb_v2_logical_type_destroy
+        $ \ty ->
+          alloca $ \out -> do
+            poke out (coerce nullPtr)
+            code <- create factory ty out nullPtr
+            c_duckdb_v2_value_destroy out >>= (@?= DuckDBV2ErrorNone)
+            pure code
   forM_ [c_duckdb_v2_value_create_null, c_duckdb_v2_value_create_type] $ \create -> do
     valueOf create DuckDBV2LogicalTypeIdBigInt >>= (@?= DuckDBV2ErrorNone)
     valueOf create DuckDBV2LogicalTypeIdAny >>= assertBool "a value of type ANY is rejected" . (/= DuckDBV2ErrorNone)

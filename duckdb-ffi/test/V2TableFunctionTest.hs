@@ -28,12 +28,15 @@ import V2Test (
   consume,
   failOnPurpose,
   output,
+  outputRaw,
+  outputView,
   readIntegers,
   readView,
   record,
   removeTestFile,
   statementError,
   statementFails,
+  useDataSource,
   withConnection,
   withFactory,
   withHandle,
@@ -62,11 +65,11 @@ withFunPtr :: (ToFunPtr a) => a -> (FunPtr a -> IO b) -> IO b
 withFunPtr callback = bracket (toFunPtr callback) freeHaskellFunPtr
 
 -- | Create a table function, configure it, and register it on the connection.
-registerTable :: DuckDBV2ConnectionHandle -> String -> (DuckDBV2TableFunctionHandle -> IO ()) -> IO ()
+registerTable :: DuckDBV2ConnectionHandle -> String -> (DuckDBV2FactoryHandle -> DuckDBV2TableFunctionHandle -> IO ()) -> IO ()
 registerTable conn name configure = withFactory conn $ \factory ->
   withHandle (c_duckdb_v2_table_function_create factory) c_duckdb_v2_table_function_destroy $ \function -> do
-    withView name $ \view -> checked (c_duckdb_v2_table_function_set_name function (coerce view))
-    configure function
+    withView name $ \view viewLen -> checked (c_duckdb_v2_table_function_set_name function view viewLen)
+    configure factory function
     checked (c_duckdb_v2_connection_register_table_function conn function)
 
 -- | Declare BIGINT result columns with the given names.
@@ -74,7 +77,7 @@ addColumns :: DuckDBV2TableFunctionBindInfoHandle -> DuckDBV2ContextHandle -> [S
 addColumns result context names = do
   factory <- output (c_duckdb_v2_context_get_factory context)
   withType factory "BIGINT" $ \ty -> forM_ names $ \name ->
-    withView name $ \view -> checked (c_duckdb_v2_table_function_bind_add_result_column result (coerce view) ty)
+    withView name $ \view viewLen -> checked (c_duckdb_v2_table_function_bind_add_result_column result view viewLen ty)
 
 -- | Pass a pointer as an opaque handle without a destructor. The caller keeps the memory.
 lend :: Ptr a -> (Ptr DuckDBV2Opaque -> IO b) -> IO b
@@ -135,53 +138,53 @@ testColumns = do
         -- A result column carries data, so the type ANY is rejected. The next call adds the column as a BIGINT.
         factory <- output (c_duckdb_v2_context_get_factory context)
         withHandle
-          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdAny (coerce nullPtr) (coerce nullPtr) 0)
+          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdAny (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
           c_duckdb_v2_logical_type_destroy
           $ \ty ->
-            withView "a" $ \name ->
-              c_duckdb_v2_table_function_bind_add_result_column result (coerce name) ty nullPtr
+            withView "a" $ \name nameLen ->
+              c_duckdb_v2_table_function_bind_add_result_column result name nameLen ty nullPtr
                 >>= assertBool "a result column of type ANY is rejected" . (/= DuckDBV2ErrorNone)
         addColumns result context ["a", "b", "c"]
         bound <- give [0] (c_duckdb_v2_function_bind_set_bind_data info)
         record binds (user, bound)
       initGlobal info _context err = callbackGuard failures err $ do
-        user <- output (c_duckdb_v2_table_function_init_global_get_user_data info)
-        bound <- output (c_duckdb_v2_table_function_init_global_get_bind_data info)
+        user <- output (c_duckdb_v2_data_source_init_global_get_user_data info)
+        bound <- output (c_duckdb_v2_data_source_init_global_get_bind_data info)
         expectRecorded "global init reads the user data and the bind data of its call" (user, bound) binds
         indexes <-
           declaredColumns
             "global init"
-            (c_duckdb_v2_table_function_init_global_get_column_count info)
-            (c_duckdb_v2_table_function_init_global_get_column_index info)
+            (c_duckdb_v2_data_source_init_global_get_column_count info)
+            (c_duckdb_v2_data_source_init_global_get_column_index info)
         record columns ("global init", user, indexes)
-        global <- give [0] (c_duckdb_v2_table_function_init_global_set_global_state info)
+        global <- give [0] (c_duckdb_v2_data_source_init_global_set_global_state info)
         record globals (bound, global)
       initLocal info _context err = callbackGuard failures err $ do
-        user <- output (c_duckdb_v2_table_function_init_local_get_user_data info)
-        bound <- output (c_duckdb_v2_table_function_init_local_get_bind_data info)
-        global <- output (c_duckdb_v2_table_function_init_local_get_global_state info)
+        user <- output (c_duckdb_v2_data_source_init_local_get_user_data info)
+        bound <- output (c_duckdb_v2_data_source_init_local_get_bind_data info)
+        global <- output (c_duckdb_v2_data_source_init_local_get_global_state info)
         expectRecorded "local init reads the user data and the bind data of its call" (user, bound) binds
         expectRecorded "local init reads the global state of its scan" (bound, global) globals
         indexes <-
           declaredColumns
             "local init"
-            (c_duckdb_v2_table_function_init_local_get_column_count info)
-            (c_duckdb_v2_table_function_init_local_get_column_index info)
+            (c_duckdb_v2_data_source_init_local_get_column_count info)
+            (c_duckdb_v2_data_source_init_local_get_column_index info)
         record columns ("local init", user, indexes)
-        local <- give [0] (c_duckdb_v2_table_function_init_local_set_local_state info)
+        local <- give [0] (c_duckdb_v2_data_source_init_local_set_local_state info)
         record locals (global, local)
       execute info _context err = callbackGuard failures err $ do
-        user <- output (c_duckdb_v2_table_function_exec_get_user_data info)
-        bound <- output (c_duckdb_v2_table_function_exec_get_bind_data info)
-        global <- output (c_duckdb_v2_table_function_exec_get_global_state info)
-        local <- output (c_duckdb_v2_table_function_exec_get_local_state info)
+        user <- output (c_duckdb_v2_data_source_exec_get_user_data info)
+        bound <- output (c_duckdb_v2_data_source_exec_get_bind_data info)
+        global <- output (c_duckdb_v2_data_source_exec_get_global_state info)
+        local <- output (c_duckdb_v2_data_source_exec_get_local_state info)
         expectRecorded "exec reads the user data and the bind data of its call" (user, bound) binds
         expectRecorded "exec reads the global state of its scan" (bound, global) globals
         expectRecorded "exec reads the local state of its thread" (global, local) locals
         indexes <-
-          declaredColumns "exec" (c_duckdb_v2_table_function_exec_get_column_count info) (c_duckdb_v2_table_function_exec_get_column_index info)
+          declaredColumns "exec" (c_duckdb_v2_data_source_exec_get_column_count info) (c_duckdb_v2_data_source_exec_get_column_index info)
         record columns ("exec", user, indexes)
-        chunk <- output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+        chunk <- output (c_duckdb_v2_data_source_exec_get_output_chunk info)
         emitted <- peek (castPtr local :: Ptr Int64)
         if emitted == 0
           then do
@@ -192,22 +195,23 @@ testColumns = do
           else setRows chunk 0
   with (1 :: Int64) $ \projectedUser -> with (2 :: Int64) $ \unprojectedUser ->
     withFunPtr (DuckDBV2TableFunctionBindCallbackFn_Aux bind) $ \bindPtr ->
-      withFunPtr (DuckDBV2TableFunctionInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
-        withFunPtr (DuckDBV2TableFunctionInitLocalCallbackFn_Aux initLocal) $ \initLocalPtr ->
-          withFunPtr (DuckDBV2TableFunctionExecCallbackFn_Aux execute) $ \executePtr -> withConnection $ \conn -> do
-            let register name user pushdown document = registerTable conn name $ \function -> do
+      withFunPtr (DuckDBV2DataSourceInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
+        withFunPtr (DuckDBV2DataSourceInitLocalCallbackFn_Aux initLocal) $ \initLocalPtr ->
+          withFunPtr (DuckDBV2DataSourceExecCallbackFn_Aux execute) $ \executePtr -> withConnection $ \conn -> do
+            let register name user pushdown document = registerTable conn name $ \factory function -> do
                   lend user (checked . c_duckdb_v2_table_function_set_user_data function)
                   checked (c_duckdb_v2_table_function_set_bind_callback function (DuckDBV2TableFunctionBindCallbackFn bindPtr))
-                  checked (c_duckdb_v2_table_function_set_init_global_callback function (DuckDBV2TableFunctionInitGlobalCallbackFn initGlobalPtr))
-                  checked (c_duckdb_v2_table_function_set_init_local_callback function (DuckDBV2TableFunctionInitLocalCallbackFn initLocalPtr))
-                  checked (c_duckdb_v2_table_function_set_exec_callback function (DuckDBV2TableFunctionExecCallbackFn executePtr))
+                  useDataSource factory (c_duckdb_v2_table_function_set_data_source function) $ \source -> do
+                    checked (c_duckdb_v2_data_source_set_init_global_callback source (DuckDBV2DataSourceInitGlobalCallbackFn initGlobalPtr))
+                    checked (c_duckdb_v2_data_source_set_init_local_callback source (DuckDBV2DataSourceInitLocalCallbackFn initLocalPtr))
+                    checked (c_duckdb_v2_data_source_set_exec_callback source (DuckDBV2DataSourceExecCallbackFn executePtr))
                   checked (c_duckdb_v2_table_function_set_projection_pushdown function (CBool pushdown))
                   output (c_duckdb_v2_table_function_get_docs function) >>= document
                 describe docs = do
-                  withView "Returns three columns." $ \description -> checked (c_duckdb_v2_function_docs_set_description docs description)
+                  withView "Returns three columns." $ \description descriptionLen -> checked (c_duckdb_v2_function_docs_set_description docs description descriptionLen)
                   forM_ ["SELECT a FROM v2_projected()", "SELECT c FROM v2_projected()"] $ \example ->
-                    withView "example" $ \title -> withView example $ \text -> checked (c_duckdb_v2_function_docs_add_example docs title text)
-                  withView "table" $ \category -> checked (c_duckdb_v2_function_docs_add_category docs category)
+                    withView "example" $ \title titleLen -> withView example $ \text textLen -> checked (c_duckdb_v2_function_docs_add_example docs title titleLen text textLen)
+                  withView "table" $ \category categoryLen -> checked (c_duckdb_v2_function_docs_add_category docs category categoryLen)
             register "v2_projected" projectedUser 1 describe
             register "v2_unprojected" unprojectedUser 0 (\_ -> pure ())
             withResult conn "SELECT c - a FROM v2_projected()" $ \result -> readIntegers result >>= (@?= replicate 3 (Just 200))
@@ -244,19 +248,19 @@ testClaimBatch = do
         record binds (user, bound)
       -- The global state holds the number of the next batch. Only one thread claims batches, so it needs no lock.
       initGlobal info _context err = callbackGuard failures err $ do
-        bound <- output (c_duckdb_v2_table_function_init_global_get_bind_data info)
-        global <- give [0] (c_duckdb_v2_table_function_init_global_set_global_state info)
+        bound <- output (c_duckdb_v2_data_source_init_global_get_bind_data info)
+        global <- give [0] (c_duckdb_v2_data_source_init_global_set_global_state info)
         record globals (bound, global)
       -- The local state holds the claimed batch, or -1, and whether exec wrote the rows of the batch.
       initLocal info _context err = callbackGuard failures err $ do
-        global <- output (c_duckdb_v2_table_function_init_local_get_global_state info)
-        local <- give [-1, 0] (c_duckdb_v2_table_function_init_local_set_local_state info)
+        global <- output (c_duckdb_v2_data_source_init_local_get_global_state info)
+        local <- give [-1, 0] (c_duckdb_v2_data_source_init_local_set_local_state info)
         record locals (global, local)
       claim info _context err = callbackGuard failures err $ do
-        user <- output (c_duckdb_v2_table_function_claim_batch_get_user_data info)
-        bound <- output (c_duckdb_v2_table_function_claim_batch_get_bind_data info)
-        global <- output (c_duckdb_v2_table_function_claim_batch_get_global_state info)
-        local <- output (c_duckdb_v2_table_function_claim_batch_get_local_state info)
+        user <- output (c_duckdb_v2_data_source_claim_batch_get_user_data info)
+        bound <- output (c_duckdb_v2_data_source_claim_batch_get_bind_data info)
+        global <- output (c_duckdb_v2_data_source_claim_batch_get_global_state info)
+        local <- output (c_duckdb_v2_data_source_claim_batch_get_local_state info)
         expectRecorded "claim batch reads the user data and the bind data of its call" (user, bound) binds
         expectRecorded "claim batch reads the global state of its scan" (bound, global) globals
         expectRecorded "claim batch reads the local state of its thread" (global, local) locals
@@ -265,17 +269,17 @@ testClaimBatch = do
           then do
             poke (castPtr global) (next + 1)
             pokeArray (castPtr local) [next, 0 :: Int64]
-            checked (c_duckdb_v2_table_function_claim_batch_set_claimed info (CBool 1))
+            checked (c_duckdb_v2_data_source_claim_batch_set_claimed info (CBool 1))
             record events ("claim " <> show next)
           else do
             -- A callback that does not call set_claimed claims nothing.
             pokeArray (castPtr local) [-1, 0 :: Int64]
             record events "claim none"
       execute info _context err = callbackGuard failures err $ do
-        local <- castPtr <$> output (c_duckdb_v2_table_function_exec_get_local_state info)
+        local <- castPtr <$> output (c_duckdb_v2_data_source_exec_get_local_state info)
         batch <- peekElemOff local 0
         written <- peekElemOff local 1
-        chunk <- output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+        chunk <- output (c_duckdb_v2_data_source_exec_get_output_chunk info)
         if batch >= 0 && written == 0
           then do
             writeColumn chunk 0 [10 * batch, 10 * batch + 1 :: Int64]
@@ -287,17 +291,18 @@ testClaimBatch = do
             record events ("empty " <> show batch)
   with (7 :: Int64) $ \user ->
     withFunPtr (DuckDBV2TableFunctionBindCallbackFn_Aux bind) $ \bindPtr ->
-      withFunPtr (DuckDBV2TableFunctionInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
-        withFunPtr (DuckDBV2TableFunctionInitLocalCallbackFn_Aux initLocal) $ \initLocalPtr ->
-          withFunPtr (DuckDBV2TableFunctionClaimBatchCallbackFn_Aux claim) $ \claimPtr ->
-            withFunPtr (DuckDBV2TableFunctionExecCallbackFn_Aux execute) $ \executePtr -> withConnection $ \conn -> do
-              registerTable conn "v2_batches" $ \function -> do
+      withFunPtr (DuckDBV2DataSourceInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
+        withFunPtr (DuckDBV2DataSourceInitLocalCallbackFn_Aux initLocal) $ \initLocalPtr ->
+          withFunPtr (DuckDBV2DataSourceClaimBatchCallbackFn_Aux claim) $ \claimPtr ->
+            withFunPtr (DuckDBV2DataSourceExecCallbackFn_Aux execute) $ \executePtr -> withConnection $ \conn -> do
+              registerTable conn "v2_batches" $ \factory function -> do
                 lend user (checked . c_duckdb_v2_table_function_set_user_data function)
                 checked (c_duckdb_v2_table_function_set_bind_callback function (DuckDBV2TableFunctionBindCallbackFn bindPtr))
-                checked (c_duckdb_v2_table_function_set_init_global_callback function (DuckDBV2TableFunctionInitGlobalCallbackFn initGlobalPtr))
-                checked (c_duckdb_v2_table_function_set_init_local_callback function (DuckDBV2TableFunctionInitLocalCallbackFn initLocalPtr))
-                checked (c_duckdb_v2_table_function_set_claim_batch_callback function (DuckDBV2TableFunctionClaimBatchCallbackFn claimPtr))
-                checked (c_duckdb_v2_table_function_set_exec_callback function (DuckDBV2TableFunctionExecCallbackFn executePtr))
+                useDataSource factory (c_duckdb_v2_table_function_set_data_source function) $ \source -> do
+                  checked (c_duckdb_v2_data_source_set_init_global_callback source (DuckDBV2DataSourceInitGlobalCallbackFn initGlobalPtr))
+                  checked (c_duckdb_v2_data_source_set_init_local_callback source (DuckDBV2DataSourceInitLocalCallbackFn initLocalPtr))
+                  checked (c_duckdb_v2_data_source_set_claim_batch_callback source (DuckDBV2DataSourceClaimBatchCallbackFn claimPtr))
+                  checked (c_duckdb_v2_data_source_set_exec_callback source (DuckDBV2DataSourceExecCallbackFn executePtr))
               withResult conn "SELECT value FROM v2_batches()" $ \result ->
                 readIntegers result >>= (@?= map Just [0, 1, 10, 11, 20, 21])
   readIORef failures >>= (@?= [])
@@ -326,22 +331,22 @@ testParallelScan = do
         bound <- give [0] (c_duckdb_v2_function_bind_set_bind_data info)
         record binds (user, bound)
       initGlobal info _context err = callbackGuard failures err $ do
-        bound <- output (c_duckdb_v2_table_function_init_global_get_bind_data info)
-        global <- give [0] (c_duckdb_v2_table_function_init_global_set_global_state info)
+        bound <- output (c_duckdb_v2_data_source_init_global_get_bind_data info)
+        global <- give [0] (c_duckdb_v2_data_source_init_global_set_global_state info)
         record globals (bound, global)
         -- The maximum number of threads must be at least 1.
-        c_duckdb_v2_table_function_init_global_set_max_threads info 0 nullPtr
+        c_duckdb_v2_data_source_init_global_set_max_threads info 0 nullPtr
           >>= assertBool "a maximum of 0 threads is rejected" . (/= DuckDBV2ErrorNone)
-        checked (c_duckdb_v2_table_function_init_global_set_max_threads info 2)
+        checked (c_duckdb_v2_data_source_init_global_set_max_threads info 2)
       -- The local state holds the batch of the last chunk that the thread wrote.
       initLocal info _context err = callbackGuard failures err $ do
-        global <- output (c_duckdb_v2_table_function_init_local_get_global_state info)
-        local <- give [-1] (c_duckdb_v2_table_function_init_local_set_local_state info)
+        global <- output (c_duckdb_v2_data_source_init_local_get_global_state info)
+        local <- give [-1] (c_duckdb_v2_data_source_init_local_set_local_state info)
         record locals (global, local)
       execute info _context err = callbackGuard failures err $ do
-        local <- output (c_duckdb_v2_table_function_exec_get_local_state info)
+        local <- output (c_duckdb_v2_data_source_exec_get_local_state info)
         batch <- atomicModifyIORef' next $ \value -> (value + 1, value)
-        chunk <- output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+        chunk <- output (c_duckdb_v2_data_source_exec_get_output_chunk info)
         if batch < 8
           then do
             writeColumn chunk 0 [10 * batch + row | row <- [0 .. 2]]
@@ -349,39 +354,40 @@ testParallelScan = do
             poke (castPtr local) batch
           else setRows chunk 0
       partitionData info _context err = callbackGuard failures err $ do
-        user <- output (c_duckdb_v2_table_function_partition_data_get_user_data info)
-        bound <- output (c_duckdb_v2_table_function_partition_data_get_bind_data info)
-        global <- output (c_duckdb_v2_table_function_partition_data_get_global_state info)
-        local <- output (c_duckdb_v2_table_function_partition_data_get_local_state info)
+        user <- output (c_duckdb_v2_data_source_partition_data_get_user_data info)
+        bound <- output (c_duckdb_v2_data_source_partition_data_get_bind_data info)
+        global <- output (c_duckdb_v2_data_source_partition_data_get_global_state info)
+        local <- output (c_duckdb_v2_data_source_partition_data_get_local_state info)
         expectRecorded "partition data reads the user data and the bind data of its call" (user, bound) binds
         expectRecorded "partition data reads the global state of its scan" (bound, global) globals
         expectRecorded "partition data reads the local state of the thread that wrote the chunk" (global, local) locals
-        batchIndex <- output (c_duckdb_v2_table_function_partition_data_requires_batch_index info)
-        partitionColumns <- output (c_duckdb_v2_table_function_partition_data_requires_partition_columns info)
-        count <- output (c_duckdb_v2_table_function_partition_data_get_partition_column_count info)
+        batchIndex <- output (c_duckdb_v2_data_source_partition_data_requires_batch_index info)
+        partitionColumns <- output (c_duckdb_v2_data_source_partition_data_requires_partition_columns info)
+        count <- output (c_duckdb_v2_data_source_partition_data_get_partition_column_count info)
         record requests (batchIndex, partitionColumns, count)
-        code <- alloca $ \slot -> c_duckdb_v2_table_function_partition_data_get_partition_column_index info count slot nullPtr
+        code <- alloca $ \slot -> c_duckdb_v2_data_source_partition_data_get_partition_column_index info count slot nullPtr
         assertBool "partition data rejects the index that equals the partition column count" (code /= DuckDBV2ErrorNone)
-        c_duckdb_v2_table_function_partition_data_set_batch_index info (10 ^ (14 :: Int)) nullPtr >>= (@?= DuckDBV2ErrorInputInvalid)
+        c_duckdb_v2_data_source_partition_data_set_batch_index info (10 ^ (14 :: Int)) nullPtr >>= (@?= DuckDBV2ErrorInputInvalid)
         batch <- peek (castPtr local :: Ptr Int64)
-        checked (c_duckdb_v2_table_function_partition_data_set_batch_index info (fromIntegral batch))
+        checked (c_duckdb_v2_data_source_partition_data_set_batch_index info (fromIntegral batch))
   with (3 :: Int64) $ \user ->
     withFunPtr (DuckDBV2TableFunctionBindCallbackFn_Aux bind) $ \bindPtr ->
-      withFunPtr (DuckDBV2TableFunctionInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
-        withFunPtr (DuckDBV2TableFunctionInitLocalCallbackFn_Aux initLocal) $ \initLocalPtr ->
-          withFunPtr (DuckDBV2TableFunctionExecCallbackFn_Aux execute) $ \executePtr ->
-            withFunPtr (DuckDBV2TableFunctionPartitionDataCallbackFn_Aux partitionData) $ \partitionDataPtr -> withConnection $ \conn -> do
-              let register name configure = registerTable conn name $ \function -> do
+      withFunPtr (DuckDBV2DataSourceInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
+        withFunPtr (DuckDBV2DataSourceInitLocalCallbackFn_Aux initLocal) $ \initLocalPtr ->
+          withFunPtr (DuckDBV2DataSourceExecCallbackFn_Aux execute) $ \executePtr ->
+            withFunPtr (DuckDBV2DataSourcePartitionDataCallbackFn_Aux partitionData) $ \partitionDataPtr -> withConnection $ \conn -> do
+              let register name configure = registerTable conn name $ \factory function -> do
                     lend user (checked . c_duckdb_v2_table_function_set_user_data function)
-                    withFactory conn $ \factory -> withType factory "BIGINT" $ \ty -> withView "order" $ \parameter -> do
+                    withType factory "BIGINT" $ \ty -> withView "order" $ \parameter parameterLen -> do
                       signature <- output (c_duckdb_v2_table_function_get_signature function)
                       checked
-                        (c_duckdb_v2_function_signature_add_parameter signature (coerce parameter) ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                        (c_duckdb_v2_function_signature_add_parameter signature parameter parameterLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
                     checked (c_duckdb_v2_table_function_set_bind_callback function (DuckDBV2TableFunctionBindCallbackFn bindPtr))
-                    checked (c_duckdb_v2_table_function_set_init_global_callback function (DuckDBV2TableFunctionInitGlobalCallbackFn initGlobalPtr))
-                    checked (c_duckdb_v2_table_function_set_init_local_callback function (DuckDBV2TableFunctionInitLocalCallbackFn initLocalPtr))
-                    checked (c_duckdb_v2_table_function_set_exec_callback function (DuckDBV2TableFunctionExecCallbackFn executePtr))
-                    configure function
+                    useDataSource factory (c_duckdb_v2_table_function_set_data_source function) $ \source -> do
+                      checked (c_duckdb_v2_data_source_set_init_global_callback source (DuckDBV2DataSourceInitGlobalCallbackFn initGlobalPtr))
+                      checked (c_duckdb_v2_data_source_set_init_local_callback source (DuckDBV2DataSourceInitLocalCallbackFn initLocalPtr))
+                      checked (c_duckdb_v2_data_source_set_exec_callback source (DuckDBV2DataSourceExecCallbackFn executePtr))
+                      configure source
                   -- Return the rows of the query and the number of local states that the scan created.
                   scan sql = do
                     writeIORef next 0
@@ -391,8 +397,8 @@ testParallelScan = do
                     pure (rows, after - before)
                   expected = map Just [10 * batch + row | batch <- [0 .. 7], row <- [0 .. 2]]
               register "v2_scan" (\_ -> pure ())
-              register "v2_batched" $ \function ->
-                checked (c_duckdb_v2_table_function_set_partition_data_callback function (DuckDBV2TableFunctionPartitionDataCallbackFn partitionDataPtr))
+              register "v2_batched" $ \source ->
+                checked (c_duckdb_v2_data_source_set_partition_data_callback source (DuckDBV2DataSourcePartitionDataCallbackFn partitionDataPtr))
               (unordered, unorderedThreads) <- scan "SELECT value FROM v2_scan(0)"
               sort unordered @?= expected
               assertBool "NO_ORDER lets the scan run on more than one thread" (unorderedThreads > 1)
@@ -426,20 +432,20 @@ testPartitioning = do
         bound <- give [0] (c_duckdb_v2_function_bind_set_bind_data info)
         record binds (user, bound)
       initGlobal info _context err = callbackGuard failures err $ do
-        bound <- output (c_duckdb_v2_table_function_init_global_get_bind_data info)
-        global <- give [0] (c_duckdb_v2_table_function_init_global_set_global_state info)
+        bound <- output (c_duckdb_v2_data_source_init_global_get_bind_data info)
+        global <- give [0] (c_duckdb_v2_data_source_init_global_set_global_state info)
         record globals (bound, global)
       -- The local state holds the batch of the last chunk that the thread wrote.
       initLocal info _context err = callbackGuard failures err $ do
-        global <- output (c_duckdb_v2_table_function_init_local_get_global_state info)
-        local <- give [-1] (c_duckdb_v2_table_function_init_local_set_local_state info)
+        global <- output (c_duckdb_v2_data_source_init_local_get_global_state info)
+        local <- give [-1] (c_duckdb_v2_data_source_init_local_set_local_state info)
         record locals (global, local)
       execute info _context err = callbackGuard failures err $ do
-        local <- output (c_duckdb_v2_table_function_exec_get_local_state info)
+        local <- output (c_duckdb_v2_data_source_exec_get_local_state info)
         indexes <-
-          declaredColumns "exec" (c_duckdb_v2_table_function_exec_get_column_count info) (c_duckdb_v2_table_function_exec_get_column_index info)
+          declaredColumns "exec" (c_duckdb_v2_data_source_exec_get_column_count info) (c_duckdb_v2_data_source_exec_get_column_index info)
         batch <- atomicModifyIORef' next $ \value -> (value + 1, value)
-        chunk <- output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+        chunk <- output (c_duckdb_v2_data_source_exec_get_output_chunk info)
         let value declared row = case declared of
               1 -> 10 * batch + row
               2 -> batch
@@ -464,19 +470,19 @@ testPartitioning = do
         checked . c_duckdb_v2_table_function_partitioning_set_partition_info info $
           if indexes == [2] then DuckDBV2TablePartitionInfoSingleValuePartitions else DuckDBV2TablePartitionInfoNotPartitioned
       partitionData info context err = callbackGuard failures err $ do
-        user <- output (c_duckdb_v2_table_function_partition_data_get_user_data info)
-        bound <- output (c_duckdb_v2_table_function_partition_data_get_bind_data info)
-        global <- output (c_duckdb_v2_table_function_partition_data_get_global_state info)
-        local <- output (c_duckdb_v2_table_function_partition_data_get_local_state info)
+        user <- output (c_duckdb_v2_data_source_partition_data_get_user_data info)
+        bound <- output (c_duckdb_v2_data_source_partition_data_get_bind_data info)
+        global <- output (c_duckdb_v2_data_source_partition_data_get_global_state info)
+        local <- output (c_duckdb_v2_data_source_partition_data_get_local_state info)
         expectRecorded "partition data reads the user data and the bind data of its call" (user, bound) binds
         expectRecorded "partition data reads the global state of its scan" (bound, global) globals
         expectRecorded "partition data reads the local state of the thread that wrote the chunk" (global, local) locals
-        required <- output (c_duckdb_v2_table_function_partition_data_requires_partition_columns info)
+        required <- output (c_duckdb_v2_data_source_partition_data_requires_partition_columns info)
         indexes <-
           declaredColumns
             "partition data"
-            (c_duckdb_v2_table_function_partition_data_get_partition_column_count info)
-            (c_duckdb_v2_table_function_partition_data_get_partition_column_index info)
+            (c_duckdb_v2_data_source_partition_data_get_partition_column_count info)
+            (c_duckdb_v2_data_source_partition_data_get_partition_column_index info)
         record requests (required, indexes)
         batch <- peek (castPtr local :: Ptr Int64)
         -- The user data holds the mode of the function. Mode 0 obeys the rules of the batch index. Mode 1 sets no
@@ -485,31 +491,32 @@ testPartitioning = do
         mode <- peek (castPtr user :: Ptr Int64)
         case mode of
           1 -> pure ()
-          2 -> checked (c_duckdb_v2_table_function_partition_data_set_batch_index info (fromIntegral (10 - batch)))
-          3 -> checked (c_duckdb_v2_table_function_partition_data_set_batch_index info 0)
-          _ -> checked (c_duckdb_v2_table_function_partition_data_set_batch_index info (fromIntegral batch))
+          2 -> checked (c_duckdb_v2_data_source_partition_data_set_batch_index info (fromIntegral (10 - batch)))
+          3 -> checked (c_duckdb_v2_data_source_partition_data_set_batch_index info 0)
+          _ -> checked (c_duckdb_v2_data_source_partition_data_set_batch_index info (fromIntegral batch))
         factory <- output (c_duckdb_v2_context_get_factory context)
-        withView "text" $ \text -> withHandle (c_duckdb_v2_value_create_varchar factory text) c_duckdb_v2_value_destroy $ \wrong ->
-          c_duckdb_v2_table_function_partition_data_set_partition_value info 0 wrong nullPtr >>= (@?= DuckDBV2ErrorInputInvalid)
+        withView "text" $ \text textLen -> withHandle (c_duckdb_v2_value_create_varchar factory text textLen) c_duckdb_v2_value_destroy $ \wrong ->
+          c_duckdb_v2_data_source_partition_data_set_partition_value info 0 wrong nullPtr >>= (@?= DuckDBV2ErrorInputInvalid)
         withHandle (c_duckdb_v2_value_create_bigint factory batch) c_duckdb_v2_value_destroy $ \partition -> do
-          c_duckdb_v2_table_function_partition_data_set_partition_value info (fromIntegral (length indexes)) partition nullPtr
+          c_duckdb_v2_data_source_partition_data_set_partition_value info (fromIntegral (length indexes)) partition nullPtr
             >>= (@?= DuckDBV2ErrorInputInvalid)
-          checked (c_duckdb_v2_table_function_partition_data_set_partition_value info 0 partition)
+          checked (c_duckdb_v2_data_source_partition_data_set_partition_value info 0 partition)
   with (0 :: Int64) $ \valid -> with (1 :: Int64) $ \unindexed -> with (2 :: Int64) $ \decreasing -> with (3 :: Int64) $ \unchanged ->
     withFunPtr (DuckDBV2TableFunctionBindCallbackFn_Aux bind) $ \bindPtr ->
-      withFunPtr (DuckDBV2TableFunctionInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
-        withFunPtr (DuckDBV2TableFunctionInitLocalCallbackFn_Aux initLocal) $ \initLocalPtr ->
-          withFunPtr (DuckDBV2TableFunctionExecCallbackFn_Aux execute) $ \executePtr ->
+      withFunPtr (DuckDBV2DataSourceInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
+        withFunPtr (DuckDBV2DataSourceInitLocalCallbackFn_Aux initLocal) $ \initLocalPtr ->
+          withFunPtr (DuckDBV2DataSourceExecCallbackFn_Aux execute) $ \executePtr ->
             withFunPtr (DuckDBV2TableFunctionPartitioningCallbackFn_Aux partitioning) $ \partitioningPtr ->
-              withFunPtr (DuckDBV2TableFunctionPartitionDataCallbackFn_Aux partitionData) $ \partitionDataPtr -> withConnection $ \conn -> do
-                let register name user = registerTable conn name $ \function -> do
+              withFunPtr (DuckDBV2DataSourcePartitionDataCallbackFn_Aux partitionData) $ \partitionDataPtr -> withConnection $ \conn -> do
+                let register name user = registerTable conn name $ \factory function -> do
                       lend user (checked . c_duckdb_v2_table_function_set_user_data function)
                       checked (c_duckdb_v2_table_function_set_bind_callback function (DuckDBV2TableFunctionBindCallbackFn bindPtr))
-                      checked (c_duckdb_v2_table_function_set_init_global_callback function (DuckDBV2TableFunctionInitGlobalCallbackFn initGlobalPtr))
-                      checked (c_duckdb_v2_table_function_set_init_local_callback function (DuckDBV2TableFunctionInitLocalCallbackFn initLocalPtr))
-                      checked (c_duckdb_v2_table_function_set_exec_callback function (DuckDBV2TableFunctionExecCallbackFn executePtr))
+                      useDataSource factory (c_duckdb_v2_table_function_set_data_source function) $ \source -> do
+                        checked (c_duckdb_v2_data_source_set_init_global_callback source (DuckDBV2DataSourceInitGlobalCallbackFn initGlobalPtr))
+                        checked (c_duckdb_v2_data_source_set_init_local_callback source (DuckDBV2DataSourceInitLocalCallbackFn initLocalPtr))
+                        checked (c_duckdb_v2_data_source_set_exec_callback source (DuckDBV2DataSourceExecCallbackFn executePtr))
+                        checked (c_duckdb_v2_data_source_set_partition_data_callback source (DuckDBV2DataSourcePartitionDataCallbackFn partitionDataPtr))
                       checked (c_duckdb_v2_table_function_set_partitioning_callback function (DuckDBV2TableFunctionPartitioningCallbackFn partitioningPtr))
-                      checked (c_duckdb_v2_table_function_set_partition_data_callback function (DuckDBV2TableFunctionPartitionDataCallbackFn partitionDataPtr))
                       checked (c_duckdb_v2_table_function_set_projection_pushdown function (CBool 1))
                     query name = "SELECT k * 100 + count(v) FROM " <> name <> "() GROUP BY k ORDER BY k"
                 forM_
@@ -546,40 +553,41 @@ testProgress = do
         record binds (user, bound)
       -- The global state holds the number of rows written. Only one thread writes rows.
       initGlobal info _context err = callbackGuard failures err $ do
-        bound <- output (c_duckdb_v2_table_function_init_global_get_bind_data info)
-        global <- give [0] (c_duckdb_v2_table_function_init_global_set_global_state info)
+        bound <- output (c_duckdb_v2_data_source_init_global_get_bind_data info)
+        global <- give [0] (c_duckdb_v2_data_source_init_global_set_global_state info)
         record globals (bound, global)
       execute info _context err = callbackGuard failures err $ do
-        global <- castPtr <$> output (c_duckdb_v2_table_function_exec_get_global_state info)
+        global <- castPtr <$> output (c_duckdb_v2_data_source_exec_get_global_state info)
         written <- peek global
-        chunk <- output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+        chunk <- output (c_duckdb_v2_data_source_exec_get_output_chunk info)
         if written < (20 :: Int64)
           then writeColumn chunk 0 [written] >> setRows chunk 1 >> poke global (written + 1)
           else setRows chunk 0
       progress info _context err = callbackGuard failures err $ do
         atomicModifyIORef' calls $ \count -> (count + 1, ())
-        user <- output (c_duckdb_v2_table_function_progress_get_user_data info)
-        bound <- output (c_duckdb_v2_table_function_progress_get_bind_data info)
-        global <- output (c_duckdb_v2_table_function_progress_get_global_state info)
+        user <- output (c_duckdb_v2_data_source_progress_get_user_data info)
+        bound <- output (c_duckdb_v2_data_source_progress_get_bind_data info)
+        global <- output (c_duckdb_v2_data_source_progress_get_global_state info)
         expectRecorded "progress reads the user data and the bind data of its call" (user, bound) binds
         expectRecorded "progress reads the global state of its scan" (bound, global) globals
         percent <- peek (castPtr bound :: Ptr Int64)
-        checked (c_duckdb_v2_table_function_progress_set_progress info (fromIntegral percent / 100))
+        checked (c_duckdb_v2_data_source_progress_set_progress info (fromIntegral percent / 100))
   with (5 :: Int64) $ \user ->
     withFunPtr (DuckDBV2TableFunctionBindCallbackFn_Aux bind) $ \bindPtr ->
-      withFunPtr (DuckDBV2TableFunctionInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
-        withFunPtr (DuckDBV2TableFunctionExecCallbackFn_Aux execute) $ \executePtr ->
-          withFunPtr (DuckDBV2TableFunctionProgressCallbackFn_Aux progress) $ \progressPtr -> withConnection $ \conn -> do
-            registerTable conn "v2_progress" $ \function -> do
+      withFunPtr (DuckDBV2DataSourceInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
+        withFunPtr (DuckDBV2DataSourceExecCallbackFn_Aux execute) $ \executePtr ->
+          withFunPtr (DuckDBV2DataSourceProgressCallbackFn_Aux progress) $ \progressPtr -> withConnection $ \conn -> do
+            registerTable conn "v2_progress" $ \factory function -> do
               lend user (checked . c_duckdb_v2_table_function_set_user_data function)
-              withFactory conn $ \factory -> withType factory "BIGINT" $ \ty -> withView "percent" $ \parameter -> do
+              withType factory "BIGINT" $ \ty -> withView "percent" $ \parameter parameterLen -> do
                 signature <- output (c_duckdb_v2_table_function_get_signature function)
                 checked
-                  (c_duckdb_v2_function_signature_add_parameter signature (coerce parameter) ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                  (c_duckdb_v2_function_signature_add_parameter signature parameter parameterLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
               checked (c_duckdb_v2_table_function_set_bind_callback function (DuckDBV2TableFunctionBindCallbackFn bindPtr))
-              checked (c_duckdb_v2_table_function_set_init_global_callback function (DuckDBV2TableFunctionInitGlobalCallbackFn initGlobalPtr))
-              checked (c_duckdb_v2_table_function_set_exec_callback function (DuckDBV2TableFunctionExecCallbackFn executePtr))
-              checked (c_duckdb_v2_table_function_set_progress_callback function (DuckDBV2TableFunctionProgressCallbackFn progressPtr))
+              useDataSource factory (c_duckdb_v2_table_function_set_data_source function) $ \source -> do
+                checked (c_duckdb_v2_data_source_set_init_global_callback source (DuckDBV2DataSourceInitGlobalCallbackFn initGlobalPtr))
+                checked (c_duckdb_v2_data_source_set_exec_callback source (DuckDBV2DataSourceExecCallbackFn executePtr))
+                checked (c_duckdb_v2_data_source_set_progress_callback source (DuckDBV2DataSourceProgressCallbackFn progressPtr))
             let current = alloca $ \percentage -> alloca $ \processed -> alloca $ \total -> do
                   checked (c_duckdb_v2_connection_progress_get conn percentage processed total)
                   (,,) <$> peek percentage <*> peek processed <*> peek total
@@ -630,11 +638,11 @@ testBindInfo =
       users <- newIORef [] -- the user data that each get bind info call read
       let bind _info result context err = callbackGuard failures err (addColumns result context ["value"])
           -- The global state of the scan of a file holds whether exec wrote the row of the file.
-          initGlobal info _context err = callbackGuard failures err (() <$ give [0] (c_duckdb_v2_table_function_init_global_set_global_state info))
+          initGlobal info _context err = callbackGuard failures err (() <$ give [0] (c_duckdb_v2_data_source_init_global_set_global_state info))
           execute info _context err = callbackGuard failures err $ do
-            global <- castPtr <$> output (c_duckdb_v2_table_function_exec_get_global_state info)
+            global <- castPtr <$> output (c_duckdb_v2_data_source_exec_get_global_state info)
             written <- peek global
-            chunk <- output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+            chunk <- output (c_duckdb_v2_data_source_exec_get_output_chunk info)
             if written == (0 :: Int64)
               then writeColumn chunk 0 [42] >> setRows chunk 1 >> poke global 1
               else setRows chunk 0
@@ -643,24 +651,25 @@ testBindInfo =
               output (c_duckdb_v2_table_function_get_bind_info_get_user_data info) >>= record users
       with (6 :: Int64) $ \user ->
         withFunPtr (DuckDBV2TableFunctionBindCallbackFn_Aux bind) $ \bindPtr ->
-          withFunPtr (DuckDBV2TableFunctionInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
-            withFunPtr (DuckDBV2TableFunctionExecCallbackFn_Aux execute) $ \executePtr ->
+          withFunPtr (DuckDBV2DataSourceInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
+            withFunPtr (DuckDBV2DataSourceExecCallbackFn_Aux execute) $ \executePtr ->
               withFunPtr (DuckDBV2TableFunctionGetBindInfoCallbackFn_Aux getBindInfo) $ \getBindInfoPtr -> do
                 withConnection $ \conn -> do
-                  registerTable conn "v2_file" $ \function -> do
+                  registerTable conn "v2_file" $ \factory function -> do
                     lend user (checked . c_duckdb_v2_table_function_set_user_data function)
-                    withFactory conn $ \factory -> withType factory "VARCHAR" $ \ty -> withView "path" $ \parameter -> do
+                    withType factory "VARCHAR" $ \ty -> withView "path" $ \parameter parameterLen -> do
                       signature <- output (c_duckdb_v2_table_function_get_signature function)
                       checked
-                        (c_duckdb_v2_function_signature_add_parameter signature (coerce parameter) ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                        (c_duckdb_v2_function_signature_add_parameter signature parameter parameterLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
                     checked (c_duckdb_v2_table_function_set_bind_callback function (DuckDBV2TableFunctionBindCallbackFn bindPtr))
-                    checked (c_duckdb_v2_table_function_set_init_global_callback function (DuckDBV2TableFunctionInitGlobalCallbackFn initGlobalPtr))
-                    checked (c_duckdb_v2_table_function_set_exec_callback function (DuckDBV2TableFunctionExecCallbackFn executePtr))
+                    useDataSource factory (c_duckdb_v2_table_function_set_data_source function) $ \source -> do
+                      checked (c_duckdb_v2_data_source_set_init_global_callback source (DuckDBV2DataSourceInitGlobalCallbackFn initGlobalPtr))
+                      checked (c_duckdb_v2_data_source_set_exec_callback source (DuckDBV2DataSourceExecCallbackFn executePtr))
                     checked (c_duckdb_v2_table_function_set_get_bind_info_callback function (DuckDBV2TableFunctionGetBindInfoCallbackFn getBindInfoPtr))
                   withFactory conn $ \factory ->
                     withHandle (c_duckdb_v2_multi_file_function_create factory) c_duckdb_v2_multi_file_function_destroy $ \files -> do
-                      withView "v2_files" $ \name -> checked (c_duckdb_v2_multi_file_function_set_name files (coerce name))
-                      withView "v2_file" $ \name -> checked (c_duckdb_v2_multi_file_function_set_single_file_function files (coerce name))
+                      withView "v2_files" $ \name nameLen -> checked (c_duckdb_v2_multi_file_function_set_name files name nameLen)
+                      withView "v2_file" $ \name nameLen -> checked (c_duckdb_v2_multi_file_function_set_single_file_function files name nameLen)
                       checked (c_duckdb_v2_connection_register_multi_file_function conn files)
                   withResult conn ("SELECT value FROM v2_files('" <> path <> "')") $ \result -> readIntegers result >>= (@?= [Just 42])
                 readIORef failures >>= (@?= [])
@@ -689,11 +698,11 @@ columnsOf (Node _ _ detail children) = [column | Column column <- [detail]] <> c
 -- The test reads the borrowed name after it destroys the qualified name, so that Valgrind checks the lifetime of the name.
 functionName :: DuckDBV2ExpressionHandle -> IO [String]
 functionName node = do
-  name <- output (c_duckdb_v2_expression_function_get_name node)
+  name <- outputRaw (c_duckdb_v2_expression_function_get_name node)
   parts <- withHandle (c_duckdb_v2_expression_function_get_qname node) c_duckdb_v2_qname_destroy $ \qname -> do
     count <- output (c_duckdb_v2_qname_get_part_count qname)
-    forM (take (fromIntegral count) [0 ..]) $ \index -> output (c_duckdb_v2_qname_get_part qname index) >>= readView . coerce
-  text <- readView (coerce name)
+    forM (take (fromIntegral count) [0 ..]) $ \index -> outputView (c_duckdb_v2_qname_get_part qname index)
+  text <- readView name
   assertBool ("the qualified name " <> show parts <> " ends with the name " <> text) (drop (length parts - 1) parts == [text])
   pure parts
 
@@ -729,7 +738,9 @@ readNode info node = do
     rejected "cast_get_mode rejects a node that is not a cast" (c_duckdb_v2_expression_cast_get_mode node)
   -- The header does not tell if IN is a comparison. Thus the walk does not examine the name functions on IN.
   unless (kind `elem` calls || kind == DuckDBV2ExpressionTypeCompareIn) $ do
-    rejected "function_get_name rejects a node that is not a function call" (c_duckdb_v2_expression_function_get_name node)
+    rejected
+      "function_get_name rejects a node that is not a function call"
+      (\slot err -> alloca $ \len -> c_duckdb_v2_expression_function_get_name node slot len err)
     rejected
       "function_get_qname rejects a node that is not a function call"
       (\slot err -> c_duckdb_v2_expression_function_get_qname node slot err <* c_duckdb_v2_qname_destroy slot)
@@ -766,15 +777,15 @@ testFilterPushdown = do
         record binds (user, bound)
       -- The global state holds whether exec wrote the rows. Only one thread writes rows.
       initGlobal info _context err = callbackGuard failures err $ do
-        bound <- output (c_duckdb_v2_table_function_init_global_get_bind_data info)
+        bound <- output (c_duckdb_v2_data_source_init_global_get_bind_data info)
         peek (castPtr bound :: Ptr Int64) >>= record scans
-        () <$ give [0] (c_duckdb_v2_table_function_init_global_set_global_state info)
+        () <$ give [0] (c_duckdb_v2_data_source_init_global_set_global_state info)
       execute info _context err = callbackGuard failures err $ do
-        global <- castPtr <$> output (c_duckdb_v2_table_function_exec_get_global_state info)
+        global <- castPtr <$> output (c_duckdb_v2_data_source_exec_get_global_state info)
         written <- peek global
         indexes <-
-          declaredColumns "exec" (c_duckdb_v2_table_function_exec_get_column_count info) (c_duckdb_v2_table_function_exec_get_column_index info)
-        chunk <- output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+          declaredColumns "exec" (c_duckdb_v2_data_source_exec_get_column_count info) (c_duckdb_v2_data_source_exec_get_column_index info)
+        chunk <- output (c_duckdb_v2_data_source_exec_get_output_chunk info)
         if written == (0 :: Int64)
           then do
             forM_ (zip [0 ..] indexes) $ \(position, declared) -> writeColumn chunk position [100 * fromIntegral declared + row | row <- [0 .. 4]]
@@ -804,14 +815,15 @@ testFilterPushdown = do
         record offers (sort columns, sort predicates)
   with (-1 :: Int64) $ \declining -> with (2 :: Int64) $ \accepting ->
     withFunPtr (DuckDBV2TableFunctionBindCallbackFn_Aux bind) $ \bindPtr ->
-      withFunPtr (DuckDBV2TableFunctionInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
-        withFunPtr (DuckDBV2TableFunctionExecCallbackFn_Aux execute) $ \executePtr ->
+      withFunPtr (DuckDBV2DataSourceInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
+        withFunPtr (DuckDBV2DataSourceExecCallbackFn_Aux execute) $ \executePtr ->
           withFunPtr (DuckDBV2TableFunctionFilterPushdownCallbackFn_Aux pushdown) $ \pushdownPtr -> withConnection $ \conn -> do
-            let register name user = registerTable conn name $ \function -> do
+            let register name user = registerTable conn name $ \factory function -> do
                   lend user (checked . c_duckdb_v2_table_function_set_user_data function)
                   checked (c_duckdb_v2_table_function_set_bind_callback function (DuckDBV2TableFunctionBindCallbackFn bindPtr))
-                  checked (c_duckdb_v2_table_function_set_init_global_callback function (DuckDBV2TableFunctionInitGlobalCallbackFn initGlobalPtr))
-                  checked (c_duckdb_v2_table_function_set_exec_callback function (DuckDBV2TableFunctionExecCallbackFn executePtr))
+                  useDataSource factory (c_duckdb_v2_table_function_set_data_source function) $ \source -> do
+                    checked (c_duckdb_v2_data_source_set_init_global_callback source (DuckDBV2DataSourceInitGlobalCallbackFn initGlobalPtr))
+                    checked (c_duckdb_v2_data_source_set_exec_callback source (DuckDBV2DataSourceExecCallbackFn executePtr))
                   checked (c_duckdb_v2_table_function_set_filter_pushdown_callback function (DuckDBV2TableFunctionFilterPushdownCallbackFn pushdownPtr))
                   checked (c_duckdb_v2_table_function_set_projection_pushdown function (CBool 1))
                 -- Return the values of a and the different (declared columns, predicates) of the filter pushdown calls.
@@ -823,8 +835,10 @@ testFilterPushdown = do
                   readIORef scans >>= (@?= [fromIntegral (length seen)])
                   pure (rows, nub seen)
                 -- The engine applies each predicate that the callback does not accept.
-                declined condition rows columns predicates =
-                  query "v2_declining" (" WHERE " <> condition) >>= (@?= (map Just rows, [(columns, sort predicates)]))
+                declined condition rows columns predicates = declinedCalls condition rows [(columns, predicates)]
+                -- The same, for a condition that makes several calls. The test lists the calls in the order that they happen.
+                declinedCalls condition rows calls =
+                  query "v2_declining" (" WHERE " <> condition) >>= (@?= (map Just rows, [(columns, sort predicates) | (columns, predicates) <- calls]))
                 -- The engine does not apply an accepted predicate, and the scan does not apply it either.
                 accepted condition rows columns predicates = do
                   (result, seen) <- query "v2_accepting" (" WHERE " <> condition)
@@ -857,11 +871,12 @@ testFilterPushdown = do
               [3]
               [0, 2]
               [equal (cast DuckDBV2LogicalTypeIdInteger DuckDBV2CastModeNormal (column 2)) (constant DuckDBV2LogicalTypeIdInteger (Just 203))]
+            -- DuckDB 2.1 folds TRY_CAST(c AS VARCHAR) = '203' to c = 203, so the test uses a TRY_CAST that stays.
             declined
-              "TRY_CAST(c AS VARCHAR) = '203'"
+              "TRY_CAST(c AS INTEGER) = 203"
               [3]
               [0, 2]
-              [equal (cast DuckDBV2LogicalTypeIdVarchar DuckDBV2CastModeTry (column 2)) (constant DuckDBV2LogicalTypeIdVarchar (Just 203))]
+              [equal (cast DuckDBV2LogicalTypeIdInteger DuckDBV2CastModeTry (column 2)) (constant DuckDBV2LogicalTypeIdInteger (Just 203))]
             declined
               "(a = 1 AND c = 201) OR b = 103"
               [1, 3]
@@ -873,7 +888,23 @@ testFilterPushdown = do
                   , equal (column 1) (bigint 103)
                   ]
               ]
-            declined "c BETWEEN 201 AND 203" [1, 2, 3] [0, 2] [boolean DuckDBV2ExpressionTypeCompareBetween Other [column 2, bigint 201, bigint 203]]
+            -- DuckDB 2.1 makes two calls for BETWEEN: first with the c >= 201 AND c <= 203 conjunction, then with the BETWEEN node.
+            declinedCalls
+              "c BETWEEN 201 AND 203"
+              [1, 2, 3]
+              [
+                ( [0, 2]
+                ,
+                  [ boolean
+                      DuckDBV2ExpressionTypeConjunctionAnd
+                      Other
+                      [ comparison DuckDBV2ExpressionTypeCompareGreaterthanorequalto ">=" (column 2) (bigint 201)
+                      , comparison DuckDBV2ExpressionTypeCompareLessthanorequalto "<=" (column 2) (bigint 203)
+                      ]
+                  ]
+                )
+              , ([0, 2], [boolean DuckDBV2ExpressionTypeCompareBetween Other [column 2, bigint 201, bigint 203]])
+              ]
             declined "c IN (201, 203)" [1, 3] [0, 2] [boolean DuckDBV2ExpressionTypeCompareIn Other [column 2, bigint 201, bigint 203]]
             declined
               "CASE WHEN a = 1 THEN NULL ELSE c END IS NULL"
@@ -922,7 +953,7 @@ testFailingCallbacks = do
             withHandle
               (c_duckdb_v2_function_bind_get_arg_value info 0)
               c_duckdb_v2_value_destroy
-              (\value -> output (c_duckdb_v2_value_get_varchar value) >>= readView)
+              (\value -> outputView (c_duckdb_v2_value_get_varchar value))
           -- The function has one parameter, so the index 1 is out of bounds.
           rejected
             "get_arg_value rejects the index that equals the argument count"
@@ -935,30 +966,31 @@ testFailingCallbacks = do
           callbackGuard failures err $
             output (c_duckdb_v2_table_function_filter_pushdown_get_bind_data info) >>= phaseOf >>= (`failIn` "pushdown")
         initGlobal info _context err = callbackGuard failures err $ do
-          phase <- output (c_duckdb_v2_table_function_init_global_get_bind_data info) >>= phaseOf
-          own 2 phase (c_duckdb_v2_table_function_init_global_set_global_state info)
+          phase <- output (c_duckdb_v2_data_source_init_global_get_bind_data info) >>= phaseOf
+          own 2 phase (c_duckdb_v2_data_source_init_global_set_global_state info)
           failIn phase "init"
         execute info _context err = callbackGuard failures err $ do
-          output (c_duckdb_v2_table_function_exec_get_bind_data info) >>= phaseOf >>= (`failIn` "exec")
-          global <- castPtr <$> output (c_duckdb_v2_table_function_exec_get_global_state info)
+          output (c_duckdb_v2_data_source_exec_get_bind_data info) >>= phaseOf >>= (`failIn` "exec")
+          global <- castPtr <$> output (c_duckdb_v2_data_source_exec_get_global_state info)
           written <- peekElemOff global 2
-          chunk <- output (c_duckdb_v2_table_function_exec_get_output_chunk info)
+          chunk <- output (c_duckdb_v2_data_source_exec_get_output_chunk info)
           if written == (0 :: Int64)
             then writeColumn chunk 0 [1, 2, 3] >> setRows chunk 3 >> pokeElemOff global 2 1
             else setRows chunk 0
     withFunPtr (DuckDBV2TableFunctionBindCallbackFn_Aux bind) $ \bindPtr ->
       withFunPtr (DuckDBV2TableFunctionFilterPushdownCallbackFn_Aux pushdown) $ \pushdownPtr ->
-        withFunPtr (DuckDBV2TableFunctionInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
-          withFunPtr (DuckDBV2TableFunctionExecCallbackFn_Aux execute) $ \executePtr -> withConnection $ \conn -> do
-            registerTable conn "v2_failing" $ \function -> do
-              withFactory conn $ \factory -> withType factory "VARCHAR" $ \ty -> withView "phase" $ \parameter -> do
+        withFunPtr (DuckDBV2DataSourceInitGlobalCallbackFn_Aux initGlobal) $ \initGlobalPtr ->
+          withFunPtr (DuckDBV2DataSourceExecCallbackFn_Aux execute) $ \executePtr -> withConnection $ \conn -> do
+            registerTable conn "v2_failing" $ \factory function -> do
+              withType factory "VARCHAR" $ \ty -> withView "phase" $ \parameter parameterLen -> do
                 signature <- output (c_duckdb_v2_table_function_get_signature function)
                 checked
-                  (c_duckdb_v2_function_signature_add_parameter signature (coerce parameter) ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                  (c_duckdb_v2_function_signature_add_parameter signature parameter parameterLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
               checked (c_duckdb_v2_table_function_set_bind_callback function (DuckDBV2TableFunctionBindCallbackFn bindPtr))
               checked (c_duckdb_v2_table_function_set_filter_pushdown_callback function (DuckDBV2TableFunctionFilterPushdownCallbackFn pushdownPtr))
-              checked (c_duckdb_v2_table_function_set_init_global_callback function (DuckDBV2TableFunctionInitGlobalCallbackFn initGlobalPtr))
-              checked (c_duckdb_v2_table_function_set_exec_callback function (DuckDBV2TableFunctionExecCallbackFn executePtr))
+              useDataSource factory (c_duckdb_v2_table_function_set_data_source function) $ \source -> do
+                checked (c_duckdb_v2_data_source_set_init_global_callback source (DuckDBV2DataSourceInitGlobalCallbackFn initGlobalPtr))
+                checked (c_duckdb_v2_data_source_set_exec_callback source (DuckDBV2DataSourceExecCallbackFn executePtr))
             let query phase = "SELECT value FROM v2_failing('" <> phase <> "') WHERE value > 1"
                 -- Return the kinds of the states that DuckDB destroyed since the last call.
                 takeDestroyed = sort <$> atomicModifyIORef' destroyed (\kinds -> ([], kinds))
@@ -991,34 +1023,35 @@ testFailingCallbacks = do
 testRegistration :: IO ()
 testRegistration =
   withFunPtr (DuckDBV2TableFunctionBindCallbackFn_Aux (\_ _ _ _ -> pure ())) $ \bindPtr ->
-    withFunPtr (DuckDBV2TableFunctionExecCallbackFn_Aux (\_ _ _ -> pure ())) $ \executePtr ->
+    withFunPtr (DuckDBV2DataSourceExecCallbackFn_Aux (\_ _ _ -> pure ())) $ \executePtr ->
       withFunPtr (DuckDBV2TableFunctionPartitioningCallbackFn_Aux (\_ _ _ -> pure ())) $ \partitioningPtr ->
-        withFunPtr (DuckDBV2TableFunctionPartitionDataCallbackFn_Aux (\_ _ _ -> pure ())) $ \partitionDataPtr ->
+        withFunPtr (DuckDBV2DataSourcePartitionDataCallbackFn_Aux (\_ _ _ -> pure ())) $ \partitionDataPtr ->
           withConnection $ \conn -> withConnection $ \other -> do
             let factoryFor change = if change == "another database" then other else conn
                 -- Register a table function with one parameter of the given type, with the change applied.
                 registerFunction name parameter change = withFactory (factoryFor change) $ \factory ->
                   withHandle (c_duckdb_v2_table_function_create factory) c_duckdb_v2_table_function_destroy $ \function -> do
-                    unless (change == "no name") $ withView name $ \view -> checked (c_duckdb_v2_table_function_set_name function (coerce view))
+                    unless (change == "no name") $ withView name $ \view viewLen -> checked (c_duckdb_v2_table_function_set_name function view viewLen)
                     signature <- output (c_duckdb_v2_table_function_get_signature function)
-                    withType factory parameter $ \ty -> withView "input" $ \view ->
-                      checked (c_duckdb_v2_function_signature_add_parameter signature (coerce view) ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                    withType factory parameter $ \ty -> withView "input" $ \view viewLen ->
+                      checked (c_duckdb_v2_function_signature_add_parameter signature view viewLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
                     when (change == "a return type") $ withType factory "BIGINT" (checked . c_duckdb_v2_function_signature_set_return_type signature)
                     unless (change == "no bind callback") $
                       checked (c_duckdb_v2_table_function_set_bind_callback function (DuckDBV2TableFunctionBindCallbackFn bindPtr))
-                    unless (change == "no exec callback") $
-                      checked (c_duckdb_v2_table_function_set_exec_callback function (DuckDBV2TableFunctionExecCallbackFn executePtr))
+                    useDataSource factory (c_duckdb_v2_table_function_set_data_source function) $ \source -> do
+                      unless (change == "no exec callback") $
+                        checked (c_duckdb_v2_data_source_set_exec_callback source (DuckDBV2DataSourceExecCallbackFn executePtr))
+                      unless (change == "no partition data callback") $
+                        checked (c_duckdb_v2_data_source_set_partition_data_callback source (DuckDBV2DataSourcePartitionDataCallbackFn partitionDataPtr))
                     checked (c_duckdb_v2_table_function_set_partitioning_callback function (DuckDBV2TableFunctionPartitioningCallbackFn partitioningPtr))
-                    unless (change == "no partition data callback") $
-                      checked (c_duckdb_v2_table_function_set_partition_data_callback function (DuckDBV2TableFunctionPartitionDataCallbackFn partitionDataPtr))
                     c_duckdb_v2_connection_register_table_function conn function nullPtr
                 -- Register a multi-file function that wraps the single-file function, with the change applied.
                 registerFiles single change = withFactory (factoryFor change) $ \factory ->
                   withHandle (c_duckdb_v2_multi_file_function_create factory) c_duckdb_v2_multi_file_function_destroy $ \files -> do
-                    unless (change == "no name") $ withView "v2_files" $ \view -> checked (c_duckdb_v2_multi_file_function_set_name files (coerce view))
+                    unless (change == "no name") $ withView "v2_files" $ \view viewLen -> checked (c_duckdb_v2_multi_file_function_set_name files view viewLen)
                     unless (change == "no single-file function") $
                       withView single $
-                        \view -> checked (c_duckdb_v2_multi_file_function_set_single_file_function files (coerce view))
+                        \view viewLen -> checked (c_duckdb_v2_multi_file_function_set_single_file_function files view viewLen)
                     c_duckdb_v2_connection_register_multi_file_function conn files nullPtr
                 refused what code = assertBool (what <> " is refused: " <> show code) (code /= DuckDBV2ErrorNone)
             forM_ ["no name", "no bind callback", "no exec callback", "no partition data callback", "a return type", "another database"] $ \change ->

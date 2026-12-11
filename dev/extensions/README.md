@@ -1,6 +1,6 @@
 # Loadable Haskell extensions
 
-This directory contains a loadable Haskell example for the pinned DuckDB 2.0.1
+This directory contains a loadable Haskell example for the pinned DuckDB 2.1.0
 release. The example is not part of either Hackage package. The reusable
 `Database.DuckDB.Simple.Extension` helper and extension-mode FFI headers are
 part of the packages. The module's Haddock describes the entry point, typed
@@ -45,15 +45,17 @@ are not tested. If the RTS cannot start, the process ends.
 `Extension.createFunction` and `Extension.createFunctionWithState` use the same
 typed argument and result conversions as the connection API. `Extension` also
 has the typed registrations of the connection API: `createAggregate`,
-`createTableFunction`, `registerReplacementScan`,
+`createTableFunction`, `createTableInOutFunction`, `createCollation`,
+`registerReplacementScan`,
 `registerCustomType`, `registerMultiFileFunction`, `registerCopyToFunction`,
 `registerCopyFromFunction`, and `registerCopyFunction`. These functions take
 the `Extension` value. A replacement scan of an extension belongs to the
 instance.
-`Extension.extensionTarget` gives the `RegistrationTarget` for the functions of
-the V2 modules, for example
-`Database.DuckDB.Simple.V2.Registration.registerAggregateFunctionWith`. Use it
-only with those functions. The target must not escape the entrypoint.
+`Extension.extensionTarget` gives the `RegistrationTarget` for the functions
+that take one, for example
+`Database.DuckDB.Simple.V2.Registration.registerAggregateFunctionWith` and
+`Database.DuckDB.Simple.Secret.registerSecretTypeOn`. Use it only with those
+functions. The target must not escape the entrypoint.
 Initialization and callback exceptions become native errors. Managed
 registration retains callback resources after the entrypoint returns.
 
@@ -72,8 +74,9 @@ requires a matching package pin and a rebuilt extension.
 The example registers typed scalar functions, scalar and table macros, a
 PRAGMA, a typed custom option, and a log sink. They exercise native results,
 batch inputs, NULLs, Unicode text, a GEOMETRY argument, overflow, and callback
-errors. It also registers aggregate functions, a table function, a custom type,
-a replacement scan, a COPY format with both directions, and a multi-file reader.
+errors. It also registers aggregate functions, a table function, a table in-out
+function, a collation, a custom type, a replacement scan, a COPY format with
+both directions, a multi-file reader, and a secret type.
 A normal load registers no cast. When the test suite sets
 `DUCKDB_HASKELL_DEMO_GEOMETRY_CAST`, `src/TestCast.hs` registers a native cast
 from GEOMETRY to BLOB. The test checks that explicit SQL uses the cast and the
@@ -139,6 +142,10 @@ Fetch the verified native CLI and shared library for the pinned release:
 ```sh
 dev/fetch-duckdb.sh /tmp/duckdb-extension-native
 ```
+
+This step and `Pack.hs` need the 2.1.0 release archives in
+`duckdb-ffi/native.sha256`. Upstream has not published them yet. See
+[Pin updates](../../docs/duckdb-2.0.md#pin-updates).
 
 Read the target platform before packaging:
 

@@ -25,8 +25,6 @@ import Database.DuckDB.Simple.V2.Registration (
   checked,
   output,
   registerCastWith,
-  withRegistrationFactory,
-  withTypeDeclaration,
  )
 import System.Environment (lookupEnv)
 
@@ -36,19 +34,16 @@ register :: Extension -> IO ()
 register extension =
   lookupEnv "DUCKDB_HASKELL_DEMO_GEOMETRY_CAST" >>= mapM_ \_ -> do
     calls <- newIORef (0 :: Int64)
-    let target = Extension.extensionTarget extension
-    withRegistrationFactory target \factory ->
-      registerCastWith
-        target
-        ( \function -> do
-            withTypeDeclaration factory (TypeExpression "GEOMETRY") $ checked . c_duckdb_v2_cast_function_set_source_type function
-            withTypeDeclaration factory (TypeExpression "BLOB") $ checked . c_duckdb_v2_cast_function_set_target_type function
-        )
-        \info _ -> do
-          atomicModifyIORef' calls (\count -> (count + 1, ()))
-          rows <- output (c_duckdb_v2_cast_function_exec_get_row_count info)
-          vector <- output (c_duckdb_v2_cast_function_exec_get_output info)
-          checked (c_duckdb_v2_vector_set_size vector rows)
-          checked (c_duckdb_v2_vector_flatten vector)
-          forM_ [0 .. fromIntegral rows - 1 :: Int] \row -> checked (c_duckdb_v2_vector_set_null vector (fromIntegral row))
+    registerCastWith
+      (Extension.extensionTarget extension)
+      (TypeExpression "GEOMETRY")
+      (TypeExpression "BLOB")
+      Nothing
+      \_ info _ -> do
+        atomicModifyIORef' calls (\count -> (count + 1, ()))
+        rows <- output (c_duckdb_v2_scalar_function_exec_get_row_count info)
+        vector <- output (c_duckdb_v2_scalar_function_exec_get_result info)
+        checked (c_duckdb_v2_vector_set_size vector rows)
+        checked (c_duckdb_v2_vector_flatten vector)
+        forM_ [0 .. fromIntegral rows - 1 :: Int] \row -> checked (c_duckdb_v2_vector_set_null vector (fromIntegral row))
     Extension.createFunction extension "haskell_geometry_cast_calls" (readIORef calls)

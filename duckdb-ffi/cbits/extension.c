@@ -1,6 +1,7 @@
 #include "duckdb_haskell_extension.h"
 #include "Rts.h"
 #include <pthread.h>
+#include <string.h>
 
 DUCKDB_EXTENSION_GLOBAL
 
@@ -11,7 +12,8 @@ static pthread_once_t runtime_once = PTHREAD_ONCE_INIT;
 /* Negotiate and copy the host table before starting Haskell. */
 static int init_api(struct duckdb_v2_extension_input *input) {
     /* DuckDB owns this temporary table. Do not retain its address. */
-    const duckdb_ext_api_v2 *api = input->get_api(input->extension, DUCKDB_EXTENSION_API_VERSION_STRING);
+    const duckdb_ext_api_v2 *api = input->get_api(input->extension, DUCKDB_EXTENSION_API_VERSION_STRING,
+                                                 strlen(DUCKDB_EXTENSION_API_VERSION_STRING));
     if (!api) {
         /* DuckDB has recorded the negotiation error. Leave input->err alone. */
         return 0;
@@ -47,9 +49,8 @@ void duckdb_haskell_extension_load(struct duckdb_v2_extension_input *input, duck
     if (!rtsSupportsBoundThreads()) {
         /* The -N1 option ends the process when the runtime has no thread support. */
         static const char message[] = "A Haskell extension requires the threaded GHC runtime. Link it with -threaded.";
-        duckdb_v2_str text = {message, sizeof(message) - 1};
         duckdb_v2_error_info_set_code(*input->err, DUCKDB_V2_ERROR_API);
-        duckdb_v2_error_info_set_text(*input->err, &text);
+        duckdb_v2_error_info_set_text(*input->err, message, sizeof(message) - 1);
         return;
     }
     /* Keep the runtime alive while DuckDB owns Haskell callbacks and state. */

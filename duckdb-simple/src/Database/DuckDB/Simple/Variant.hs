@@ -15,7 +15,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Database.DuckDB.Simple.Element (containsType)
 import Database.DuckDB.Simple.FromField (Field (..), FieldValue (..), FromField (..), ResultError (..), returnError)
-import Database.DuckDB.Simple.Geometry (RawGeometry (..))
+import Database.DuckDB.Simple.Geometry (RawGeography (..), RawGeometry (..))
 import Database.DuckDB.Simple.LogicalRep (LogicalTypeId (..), LogicalTypeRep (..), StructField (..), StructValue (..), withoutAliases)
 
 -- | A VARIANT value. The payload is a 'FieldValue' with the native type of the
@@ -23,9 +23,9 @@ import Database.DuckDB.Simple.LogicalRep (LogicalTypeId (..), LogicalTypeRep (..
 -- whose fields have the VARIANT type. Decoded object keys use DuckDB's native
 -- lexicographic order. Array elements retain their order. SQL NULL is 'FieldNull'.
 -- A t'Variant' parameter binds its payload as a VARIANT. A VARIANT cannot hold
--- TYPE, UNION, MAP, ENUM, or the CRS of a GEOMETRY. A parameter with such a
--- payload raises an error at any depth. Results preserve their native scalar
--- types and nested values through public V2 operations.
+-- TYPE, UNION, MAP, ENUM, or the CRS of a GEOMETRY or a GEOGRAPHY. A parameter
+-- with such a payload raises an error at any depth. Results preserve their
+-- native scalar types and nested values through public V2 operations.
 newtype Variant = Variant {variantPayload :: FieldValue}
   deriving (Eq, Show)
 
@@ -42,7 +42,8 @@ variantObject entries =
 
 -- | Reads a value that a VARIANT can hold: the value of a VARIANT column, or a
 -- value of another SQL type with that shape. The shape can be a scalar
--- other than TYPE or ENUM, GEOMETRY with no CRS, or a LIST of such values.
+-- other than TYPE or ENUM, GEOMETRY or GEOGRAPHY with no CRS, or a LIST of such
+-- values.
 -- A STRUCT can have this shape if its fields have type VARIANT and its keys
 -- are in ascending order. A value of another shape fails
 -- with 'Incompatible', because the cast of DuckDB to VARIANT gives another
@@ -75,20 +76,21 @@ instance FromField Variant where
       column = if Text.null fieldName then Text.pack "c" else fieldName
 
 -- | Whether a VARIANT can hold a decoded value. A VARIANT column decodes only to
--- these values: a scalar other than TYPE or ENUM, a GEOMETRY with no CRS, a
--- 'FieldList' of such values, and a 'FieldStruct' in the form of a VARIANT
--- object. Such an object has fields of the type VARIANT that hold such values,
+-- these values: a scalar other than TYPE or ENUM, a GEOMETRY or GEOGRAPHY with
+-- no CRS, a 'FieldList' of such values, and a 'FieldStruct' in the form of a
+-- VARIANT object. Such an object has fields of the type VARIANT that hold such values,
 -- and its keys are in ascending order: DuckDB sorts the keys of an object by
 -- their UTF-8 bytes. The order of 'Text' is the order of code points, and UTF-8
 -- keeps that order in its bytes, so the two orders are the same. Each other
 -- value has no VARIANT form. This includes 'FieldArray', 'FieldTuple',
 -- other 'FieldStruct' values, 'FieldType', 'FieldEnum', 'FieldMap',
--- 'FieldUnion', and GEOMETRY with a CRS.
+-- 'FieldUnion', and GEOMETRY or GEOGRAPHY with a CRS.
 variantShape :: FieldValue -> Bool
 variantShape = \case
   FieldEnum{} -> False
   FieldType{} -> False
   FieldGeometry RawGeometry{rawGeometryCRS = Just _} -> False
+  FieldGeography RawGeography{rawGeographyCRS = Just _} -> False
   FieldMap{} -> False
   FieldUnion{} -> False
   FieldArray{} -> False

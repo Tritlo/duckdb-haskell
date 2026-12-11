@@ -179,16 +179,16 @@ testAggregateCallbacks = do
                                 withConnection $ \conn -> withFactory conn $ \factory -> do
                                   withType factory "BIGINT" $ \ty ->
                                     withHandle
-                                      (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdAny (coerce nullPtr) (coerce nullPtr) 0)
+                                      (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdAny (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
                                       c_duckdb_v2_logical_type_destroy
                                       $ \anyType ->
                                         withHandle (c_duckdb_v2_aggregate_function_create factory) c_duckdb_v2_aggregate_function_destroy $ \function -> do
-                                          withView "v2_total" $ \name -> checked (c_duckdb_v2_aggregate_function_set_name function (coerce name))
+                                          withView "v2_total" $ \name nameLen -> checked (c_duckdb_v2_aggregate_function_set_name function name nameLen)
                                           signature <- output (c_duckdb_v2_aggregate_function_get_signature function)
-                                          withView "x" $ \name -> checked (c_duckdb_v2_function_signature_add_parameter signature (coerce name) ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
-                                          withView "rest" $ \name ->
+                                          withView "x" $ \name nameLen -> checked (c_duckdb_v2_function_signature_add_parameter signature name nameLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                                          withView "rest" $ \name nameLen ->
                                             checked
-                                              (c_duckdb_v2_function_signature_add_parameter signature (coerce name) ty (coerce nullPtr) DuckDBV2FunctionParameterKindPositionalVariadic)
+                                              (c_duckdb_v2_function_signature_add_parameter signature name nameLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindPositionalVariadic)
                                           -- The bind callback sets the concrete return type.
                                           checked (c_duckdb_v2_function_signature_set_return_type signature anyType)
                                           with (borrowedOpaque user) $ \opaque -> checked (c_duckdb_v2_aggregate_function_set_user_data function opaque)
@@ -202,8 +202,8 @@ testAggregateCallbacks = do
                                           output (c_duckdb_v2_aggregate_function_get_docs function) >>= fillDocs
                                           checked (c_duckdb_v2_connection_register_aggregate_function conn function)
                                   withResult conn "SELECT v2_total(i, i, i) FROM range(12) t(i) GROUP BY i % 3 ORDER BY i % 3" $ \result -> do
-                                    withHandle (c_duckdb_v2_result_get_schema result) c_duckdb_v2_schema_destroy $ \schema -> alloca $ \name -> do
-                                      ty <- output (c_duckdb_v2_schema_get_field schema 0 name)
+                                    withHandle (c_duckdb_v2_result_get_schema result) c_duckdb_v2_schema_destroy $ \schema -> alloca $ \name -> alloca $ \nameLen -> do
+                                      ty <- output (c_duckdb_v2_schema_get_field schema 0 name nameLen)
                                       output (c_duckdb_v2_logical_type_get_id ty) >>= (@?= DuckDBV2LogicalTypeIdBigInt)
                                     readIntegers result >>= (@?= [Just 18, Just 22, Just 26])
                                   -- A window over all rows combines the states of a segment tree.
@@ -308,10 +308,10 @@ testAggregateFailures = do
                                 withConnection $ \conn -> withFactory conn $ \factory -> do
                                   withType factory "BIGINT" $ \ty ->
                                     withHandle (c_duckdb_v2_aggregate_function_create factory) c_duckdb_v2_aggregate_function_destroy $ \function -> do
-                                      withView "v2_fail_sum" $ \name -> checked (c_duckdb_v2_aggregate_function_set_name function (coerce name))
+                                      withView "v2_fail_sum" $ \name nameLen -> checked (c_duckdb_v2_aggregate_function_set_name function name nameLen)
                                       signature <- output (c_duckdb_v2_aggregate_function_get_signature function)
-                                      forM_ ["stage", "x"] $ \name -> withView name $ \view ->
-                                        checked (c_duckdb_v2_function_signature_add_parameter signature (coerce view) ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                                      forM_ ["stage", "x"] $ \name -> withView name $ \view viewLen ->
+                                        checked (c_duckdb_v2_function_signature_add_parameter signature view viewLen ty (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
                                       checked (c_duckdb_v2_function_signature_set_return_type signature ty)
                                       checked (c_duckdb_v2_aggregate_function_set_bind_callback function bindPtr)
                                       checked (c_duckdb_v2_aggregate_function_set_size_callback function sizePtr)
@@ -369,7 +369,7 @@ testAggregateRegistration = do
                     $ \finalizePtr ->
                       withInstance $ \other -> withConnection $ \conn -> withFactory conn $ \factory -> withType factory "BIGINT" $ \ty ->
                         withHandle
-                          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdAny (coerce nullPtr) (coerce nullPtr) 0)
+                          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdAny (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
                           c_duckdb_v2_logical_type_destroy
                           $ \anyType -> do
                             -- The part "own factory" creates the function through the factory of another instance.
@@ -391,7 +391,7 @@ testAggregateRegistration = do
                                   c_duckdb_v2_aggregate_function_destroy
                                   $ \function -> do
                                     let unlessOmitted part = unless (omitted == part) . checked
-                                    unless (omitted == "name") $ withView "v2_registered_sum" $ \name -> checked (c_duckdb_v2_aggregate_function_set_name function (coerce name))
+                                    unless (omitted == "name") $ withView "v2_registered_sum" $ \name nameLen -> checked (c_duckdb_v2_aggregate_function_set_name function name nameLen)
                                     unlessOmitted "size callback" (c_duckdb_v2_aggregate_function_set_size_callback function sizePtr)
                                     unlessOmitted "init callback" (c_duckdb_v2_aggregate_function_set_init_callback function initializePtr)
                                     unlessOmitted "update callback" (c_duckdb_v2_aggregate_function_set_update_callback function updatePtr)

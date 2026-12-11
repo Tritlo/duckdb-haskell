@@ -3,6 +3,62 @@
 See [MIGRATION.md](https://github.com/Tritlo/duckdb-haskell/blob/main/MIGRATION.md)
 for the upgrade instructions.
 
+## 1.1.0.0
+
+- Use DuckDB 2.1.0 and `duckdb-ffi` 2.1.0.x. Rebuild loadable extensions for
+  this native release.
+- The native string helpers of `Database.DuckDB.Simple.V2.Registration` take
+  and give a pointer and a byte length, as the V2 API now does: `withText`
+  lends a `ConstPtr CChar` and a `DuckDBIdx`, `readText` copies them, and
+  `outputText` reads a text output. `withIdentifier` and `readIdentifier` are
+  removed, because DuckDB removed the identifier type. Use `withText` and
+  `outputText`.
+- The scan callbacks of `TableCallbacks` and `CopyFromCallbacks` keep their
+  field names. Their info handles are the data source handles of DuckDB 2.1,
+  for example `DuckDBV2DataSourceExecInfoHandle`, and their accessors are
+  `c_duckdb_v2_data_source_*`. The library registers them on a data source.
+- `registerCast` and `registerCastWith` pass the cast mode and scalar exec
+  info to the callback. `registerCastWith` takes the source type, target type,
+  and optional implicit cast cost.
+- Read VARIANT values with `duckdb_v2_value_variant_to_value`. The reader runs
+  no SQL and needs no helper connection or private instance, so session
+  settings and macros do not change a read. The `Variant` payload keeps its
+  form. DuckDB 2.1 converts a VARIANT of at most 127 nested levels below its
+  root, and raises an Invalid Input Error for a deeper value.
+- Add `Database.DuckDB.Simple.ObjectCache`. `cachedObject` keeps a Haskell
+  value in the object cache of an instance, by type and key, and runs its
+  action one time for each key.
+- Add `Database.DuckDB.Simple.Secret`. `createSecret`, `getSecret`, and
+  `lookupSecret` create and read DuckDB secrets. `registerSecretType` defines
+  a secret type whose `CREATE SECRET` runs a Haskell function.
+- Add table in-out functions. `createTableInOutFunction` registers a typed
+  function that takes a table, as in `f((SELECT ...))`, and gives result rows
+  for each of its rows. `Database.DuckDB.Simple.V2.Registration` adds
+  `OperatorCallbacks` and `registerTableInOutFunction` for the native operator.
+- Add `createCollation` to `Database.DuckDB.Simple`, `Function`, and
+  `Extension`. It registers a Haskell function from text to text as a
+  collation, which `COLLATE name` uses to compare and sort text.
+- Add `profilingInformation` to `Database.DuckDB.Simple.QueryMetrics`. It
+  renders the last profile as the profiler of DuckDB prints it, for example as
+  JSON or as a query tree.
+- `TableCallbacks` has two optional fields: `tableToStringCallback` reports
+  the key-value pairs that EXPLAIN shows for the scan, and
+  `tableMetricsCallback` reports the operator metrics of the scan.
+- The width and scale of `LogicalTypeDecimal` and `DecimalValue` are
+  `Word32`. DuckDB 2.1 accepts a DECIMAL wider than 38 digits and stores it as
+  a BIGNUM. Such a value reads and binds exactly.
+- `logicalTypeSQL` gives a collated VARCHAR as DuckDB 2.1 does, for example
+  `VARCHAR('nocase')`, and quotes the four new keywords of DuckDB 2.1.
+- Read and bind the GEOGRAPHY type of DuckDB 2.1. `RawGeography` in
+  `Database.DuckDB.Simple.Geometry` holds the WKB bytes and the CRS, and
+  `fromRawGeography` and `toRawGeography` convert it to and from `G.Geometry`.
+  The new constructors are `FieldGeography`, `LogicalTypeGeography`, and
+  `LogicalTypeIdGeography`. GEOGRAPHY follows the rules of GEOMETRY for CRS
+  labels, composite values, and VARIANT payloads. A GEOGRAPHY column does not
+  read as `RawGeometry` or `G.Geometry`, and a GEOMETRY column does not read as
+  `RawGeography`. An exhaustive match on `FieldValue`, `LogicalTypeRep`, or
+  `LogicalTypeId` needs the new cases.
+
 ## 1.0.1.0
 
 - Read and bind SQL `TYPE` values as `LogicalTypeRep`. This includes the

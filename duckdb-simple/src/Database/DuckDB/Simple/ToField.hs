@@ -35,6 +35,7 @@ module Database.DuckDB.Simple.ToField (
   duckdbColumnType,
   bindFieldBinding,
   renderFieldBinding,
+  fieldValueDuckValue,
 ) where
 
 import Control.Exception (bracket, mask_, onException)
@@ -67,7 +68,7 @@ import Database.DuckDB.Simple.FromField (
   TimeWithZone (..),
   sizedArrayToArray,
  )
-import Database.DuckDB.Simple.Geometry (RawGeometry (..))
+import Database.DuckDB.Simple.Geometry (RawGeography (..), RawGeometry (..))
 import Database.DuckDB.Simple.Internal (
   Statement (..),
   connectionInstance,
@@ -104,7 +105,7 @@ import Database.DuckDB.Simple.V2.LogicalRep (
  )
 import Database.DuckDB.Simple.Variant (Variant (..))
 import Foreign.C.ConstPtr (ConstPtr (..))
-import Foreign.C.Types (CDouble (..), CFloat (..))
+import Foreign.C.Types (CChar, CDouble (..), CFloat (..))
 import Foreign.Marshal (fromBool)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Marshal.Array (withArray)
@@ -147,10 +148,10 @@ class (DuckDBColumnType a) => ToDuckValue a where
   --     alive until you destroy the value. This is a rule of the library. The
   --     header says that a factory is valid for as long as its owner is. The
   --     header gives no rule for a value after the owner of its factory ends.
-  --     A value with a GEOMETRY type that has a CRS needs the factory of a
-  --     connection or of a callback context, because the factory of an
-  --     instance cannot make that type. Use 'ToField' to resolve a custom CRS
-  --     label when binding a parameter.
+  --     A value with a GEOMETRY or GEOGRAPHY type that has a CRS needs the
+  --     factory of a connection or of a callback context, because the factory
+  --     of an instance cannot make that type. Use 'ToField' to resolve a
+  --     custom CRS label when binding a parameter.
   toDuckValue :: ValueFactory -> a -> IO NativeValue
 
 valueBinding :: String -> (DuckDBV2FactoryHandle -> IO DuckDBV2ValueHandle) -> FieldBinding
@@ -537,6 +538,11 @@ bindFieldBinding stmt idx FieldBinding{fieldBindingValue} =
     let makeType rep = withInstanceHandle (connectionInstance (statementConnection stmt)) \inst -> bindingLogicalType factory inst rep
     in  bindDuckValue stmt idx (fieldBindingValue (ValueBuilder factory makeType) (preparedParameterType stmt idx))
 
+-- | Make a native value of a 'FieldValue' with a factory, as a parameter with
+-- no known type binds it. The caller owns the value.
+fieldValueDuckValue :: DuckDBV2FactoryHandle -> FieldValue -> IO DuckDBV2ValueHandle
+fieldValueDuckValue factory value = fieldBindingValue (toField value) (plainBuilder factory) (pure Nothing)
+
 -- | Render a bound parameter for error reporting.
 renderFieldBinding :: FieldBinding -> String
 renderFieldBinding FieldBinding{fieldBindingDisplay} = fieldBindingDisplay
@@ -591,9 +597,12 @@ integerBinding binds an Integer or a Natural parameter with this rule:
   SQLError with the type ErrorTypeConversion. Each other parameter, and a
   parameter with no known type, gets a BIGNUM value.
 
-- Why a HUGEINT. HUGEINT and UHUGEINT support casts to DECIMAL. BIGNUM
-  has no cast to DECIMAL. The binding uses HUGEINT within its range and
-  checks the parameter range before it binds a larger integer.
+- Why a HUGEINT. HUGEINT and UHUGEINT support casts to DECIMAL. DuckDB 2.0
+  had no cast from BIGNUM to DECIMAL. The binding uses HUGEINT within its
+  range and checks the parameter range before it binds a larger integer.
+  TODO: DuckDB 2.1 casts BIGNUM to DECIMAL with a range check, and a DECIMAL
+  wider than 38 digits can hold a value outside the HUGEINT range. Bind such
+  a value to a wide DECIMAL parameter as a BIGNUM.
 
 - Why the binding reads the parameter type only outside the HUGEINT range. A
   read of the parameter type runs the binder of DuckDB. See
@@ -759,8 +768,8 @@ instance ToField IntervalValue
 instance ToField TimeWithZone
 
 -- | Bind the value as a DECIMAL with its own width and scale. DuckDB casts it
--- to the type of the parameter. A width outside 1 to 38, or a scale larger than
--- the width, raises an t'SQLError' of the type 'ErrorInputInvalid'. An integer
+-- to the type of the parameter. The width must be positive and within DuckDB's
+-- @max_decimal_width@ setting. The scale must be at most the width. An integer
 -- that the width cannot hold raises an t'SQLError' of the type
 -- 'ErrorTypeConversion'.
 instance ToField DecimalValue where
@@ -777,6 +786,15 @@ instance ToField RawGeometry where
     builderValueBinding
       ("<geometry length=" <> show (BS.length rawGeometryWKB) <> ">")
       \builder -> rawGeometryDuckValue builder rawGeometryCRS raw
+
+-- | Bind the WKB bytes as a GEOGRAPHY value with the CRS of the raw geography.
+-- DuckDB then casts the value to the type of the parameter. See
+-- Note [Raw GEOMETRY parameters].
+instance ToField RawGeography where
+  toField raw@RawGeography{rawGeographyWKB, rawGeographyCRS} =
+    builderValueBinding
+      ("<geography length=" <> show (BS.length rawGeographyWKB) <> ">")
+      \builder -> rawGeographyDuckValue builder rawGeographyCRS raw
 
 -- | Bind a logical type as a SQL @TYPE@ value.
 instance ToField LogicalTypeRep where
@@ -901,7 +919,8 @@ instance (DuckDBColumnType k, DuckDBColumnType v, ToField k, ToField v) => ToFie
 -- has the DuckDB type of the constructor. 'FieldHugeInt' and 'FieldUHugeInt'
 -- bind as HUGEINT and UHUGEINT. 'FieldNull' binds as NULL. 'FieldStruct',
 -- 'FieldTuple', and 'FieldUnion' bind with their own types. 'FieldGeometry'
--- binds as a GEOMETRY with its CRS.
+-- binds as a GEOMETRY with its CRS, and 'FieldGeography' as a GEOGRAPHY with its
+-- CRS.
 --
 -- 'FieldList', 'FieldArray', and 'FieldMap' read the parameter type, and take
 -- the element type that their elements give. See
@@ -950,6 +969,7 @@ instance ToField FieldValue where
     FieldBool v -> toField v
     FieldBlob v -> toField v
     FieldGeometry v -> toField v
+    FieldGeography v -> toField v
     FieldDate v -> toField v
     FieldTime v -> toField v
     FieldTimestamp v -> toField v
@@ -1246,13 +1266,13 @@ floatDuckValue :: DuckDBV2FactoryHandle -> Float -> IO DuckDBV2ValueHandle
 floatDuckValue factory value = output (c_duckdb_v2_value_create_float factory (CFloat value))
 
 textDuckValue :: DuckDBV2FactoryHandle -> Text -> IO DuckDBV2ValueHandle
-textDuckValue factory value = withText value (\text -> output (c_duckdb_v2_value_create_varchar factory text))
+textDuckValue factory value = withText value (\text textLength -> output (c_duckdb_v2_value_create_varchar factory text textLength))
 
 stringDuckValue :: DuckDBV2FactoryHandle -> String -> IO DuckDBV2ValueHandle
 stringDuckValue factory = textDuckValue factory . Text.pack
 
 blobDuckValue :: DuckDBV2FactoryHandle -> BS.ByteString -> IO DuckDBV2ValueHandle
-blobDuckValue factory value = withBytes value (\bytes -> output (c_duckdb_v2_value_create_blob factory bytes))
+blobDuckValue factory value = withBytes value (\bytes bytesLength -> output (c_duckdb_v2_value_create_blob factory bytes bytesLength))
 
 uuidDuckValue :: DuckDBV2FactoryHandle -> UUID.UUID -> IO DuckDBV2ValueHandle
 uuidDuckValue factory uuid =
@@ -1266,7 +1286,7 @@ bitDuckValue factory (BitString padding bits) = do
     throwInvalidArgument "BIT requires nonempty data and padding from 0 to 7"
   let nativePadding = complement ((1 `shiftL` (8 - fromIntegral padding)) - 1) :: Word8
       payload = BS.cons padding (BS.cons (BS.head bits .|. nativePadding) (BS.tail bits))
-  withBytes payload (\bytes -> output (c_duckdb_v2_value_create_bit factory bytes))
+  withBytes payload (\bytes bytesLength -> output (c_duckdb_v2_value_create_bit factory bytes bytesLength))
 
 bigNumDuckValue :: DuckDBV2FactoryHandle -> BigNum -> IO DuckDBV2ValueHandle
 bigNumDuckValue factory (BigNum value) =
@@ -1277,7 +1297,7 @@ bigNumDuckValue factory (BigNum value) =
     allocaBytes (fromIntegral size) \storage -> do
       encode storage size
       payload <- BS.packCStringLen (castPtr storage, fromIntegral size)
-      withBytes payload (\encoded -> output (c_duckdb_v2_value_create_bignum factory encoded))
+      withBytes payload (\encoded encodedLength -> output (c_duckdb_v2_value_create_bignum factory encoded encodedLength))
 
 -- | Write the unsigned big-endian magnitude of a non-negative number into a
 -- buffer in linear time, and give the buffer and its length to the action. The
@@ -1586,9 +1606,9 @@ structValueDuckValue builder@ValueBuilder{builderFactory = factory} StructValue{
   withCreatedValues
     (zipWith (\field logical -> fieldValueWithTypeDuckValue builder (structFieldValue logical) (structFieldValue field)) fields types)
     \values ->
-      withIdentifiers names \namePtr -> withArray values \valuePtr ->
+      withIdentifiers names \namePtr nameLengths -> withArray values \valuePtr ->
         declaredCompositeValue builder (LogicalTypeStruct structValueTypes) $
-          output (c_duckdb_v2_value_create_struct factory (ConstPtr namePtr) (ConstPtr valuePtr) (fromIntegral (length values)))
+          output (c_duckdb_v2_value_create_struct factory namePtr nameLengths (ConstPtr valuePtr) (fromIntegral (length values)))
 
 -- | Construct positional fields without inferring a TUPLE from field names.
 tupleValueDuckValue
@@ -1714,6 +1734,7 @@ fieldValueWithTypeDuckValue builder@ValueBuilder{builderFactory = factory, build
   (LogicalTypeScalar dtype, _) -> scalarFieldValueDuckValue factory dtype value
   (LogicalTypeCollatedVarchar _, FieldText text) -> textDuckValue factory text
   (LogicalTypeGeometry crs, FieldGeometry raw) -> rawGeometryDuckValue builder crs raw
+  (LogicalTypeGeography crs, FieldGeography raw) -> rawGeographyDuckValue builder crs raw
   (LogicalTypeDecimal width scale, FieldDecimal decimal@DecimalValue{decimalWidth, decimalScale})
     | width == decimalWidth && scale == decimalScale -> decimalDuckValue factory decimal
   (LogicalTypeList child, FieldList values) -> sequenceValue c_duckdb_v2_value_create_list child values
@@ -1760,6 +1781,7 @@ scalarFieldValueDuckValue factory dtype value = case (dtype, value) of
   (LogicalTypeIdBlob, FieldBlob b) -> blobDuckValue factory b
   -- The type id has no CRS. See Note [Raw GEOMETRY parameters].
   (LogicalTypeIdGeometry, FieldGeometry raw) -> rawGeometryDuckValue (plainBuilder factory) Nothing raw
+  (LogicalTypeIdGeography, FieldGeography raw) -> rawGeographyDuckValue (plainBuilder factory) Nothing raw
   (LogicalTypeIdUUID, FieldUUID u) -> uuidDuckValue factory u
   (LogicalTypeIdBit, FieldBit bits) -> bitDuckValue factory bits
   (LogicalTypeIdDate, FieldDate d) -> dateDuckValue factory d
@@ -1814,12 +1836,32 @@ uhugeIntDuckValue :: DuckDBV2FactoryHandle -> Integer -> IO DuckDBV2ValueHandle
 uhugeIntDuckValue factory value = integerToUHugeInt value >>= \huge -> with huge (\ptr -> output (c_duckdb_v2_value_create_uhugeint factory (ConstPtr ptr)))
 
 decimalDuckValue :: DuckDBV2FactoryHandle -> DecimalValue -> IO DuckDBV2ValueHandle
-decimalDuckValue factory DecimalValue{decimalWidth, decimalScale, decimalInteger} = do
-  when (decimalWidth < 1 || decimalWidth > 38 || decimalScale > decimalWidth) $
+decimalDuckValue factory decimal@DecimalValue{decimalWidth, decimalScale, decimalInteger} = do
+  when (decimalWidth < 1 || decimalScale > decimalWidth) $
     throwInvalidArgument "invalid DECIMAL width or scale"
-  when (abs decimalInteger >= 10 ^ decimalWidth) $ throwConversionError "DECIMAL value exceeds declared precision"
-  huge <- integerToHugeInt decimalInteger
-  with huge (\ptr -> output (c_duckdb_v2_value_create_decimal factory (ConstPtr ptr) decimalWidth decimalScale))
+  if decimalWidth <= 38
+    then do
+      checkPrecision
+      huge <- integerToHugeInt decimalInteger
+      with huge (\ptr -> output (c_duckdb_v2_value_create_decimal factory (ConstPtr ptr) (fromIntegral decimalWidth) (fromIntegral decimalScale)))
+    else bracket (logicalTypeFromRep factory (LogicalTypeDecimal decimalWidth decimalScale)) destroyLogicalType \logical -> do
+      -- DuckDB validates the width before the precision check or formatting.
+      checkPrecision
+      bracket (textDuckValue factory (decimalText decimal)) destroyValue \text ->
+        defaultCast factory text logical
+  where
+    checkPrecision =
+      when (abs decimalInteger >= 10 ^ decimalWidth) $ throwConversionError "DECIMAL value exceeds declared precision"
+
+-- | The exact SQL text of a DECIMAL value, for example @-1.50@.
+decimalText :: DecimalValue -> Text
+decimalText DecimalValue{decimalScale, decimalInteger} =
+  let digits = Text.pack (show (abs decimalInteger))
+      scale = fromIntegral decimalScale
+      padded = Text.replicate (scale + 1 - Text.length digits) "0" <> digits
+      (whole, fraction) = Text.splitAt (Text.length padded - scale) padded
+      sign = if decimalInteger < 0 then "-" else ""
+  in  sign <> if scale == 0 then whole else whole <> "." <> fraction
 
 intervalDuckValue :: DuckDBV2FactoryHandle -> IntervalValue -> IO DuckDBV2ValueHandle
 intervalDuckValue factory IntervalValue{intervalMonths, intervalDays, intervalMicros} =
@@ -1851,11 +1893,11 @@ integerToUHugeInt value = do
   pure (DuckDBV2UhugeintT (fromIntegral value) (fromIntegral (value `shiftR` 64)))
 
 -- | Borrow generated identifier views and reject embedded NUL bytes.
-withIdentifiers :: [Text] -> (Ptr DuckDBV2IdentifierT -> IO a) -> IO a
+withIdentifiers :: [Text] -> (ConstPtr (ConstPtr CChar) -> ConstPtr DuckDBIdx -> IO a) -> IO a
 withIdentifiers names action = do
   when (any (Text.any (== '\0')) names) $
     throwInvalidArgument "logical type name contains NUL"
-  withIdentifierArray names action
+  withTextArray names action
 
 -- | Raise the error of a value that does not fit its declared type. The text
 -- names the type as DuckDB does. See Note [Type texts] in
@@ -1867,13 +1909,27 @@ typeMismatch expected actual = throwInvalidArgument ("cannot encode a value of t
 -- Note [Raw GEOMETRY parameters], and Note [User casts and the casts of the library] in
 -- "Database.DuckDB.Simple.Materialize".
 rawGeometryDuckValue :: ValueBuilder -> Maybe Text -> RawGeometry -> IO DuckDBV2ValueHandle
-rawGeometryDuckValue ValueBuilder{builderFactory = factory, builderType = makeType} crs RawGeometry{rawGeometryWKB, rawGeometryCRS} = do
-  when (rawGeometryCRS /= crs) $
-    throwInvalidArgument ("a GEOMETRY value with " <> describeCRS rawGeometryCRS <> " cannot bind as a GEOMETRY with " <> describeCRS crs)
-  bracket (makeType (LogicalTypeGeometry crs)) destroyLogicalType \logical ->
-    bracket (blobDuckValue factory rawGeometryWKB) destroyValue \blob ->
+rawGeometryDuckValue builder crs RawGeometry{rawGeometryWKB, rawGeometryCRS} =
+  wkbDuckValue LogicalTypeGeometry builder crs rawGeometryWKB rawGeometryCRS
+
+-- | Construct a GEOGRAPHY value of the declared CRS from a raw geography, as
+-- 'rawGeometryDuckValue' constructs a GEOMETRY value.
+rawGeographyDuckValue :: ValueBuilder -> Maybe Text -> RawGeography -> IO DuckDBV2ValueHandle
+rawGeographyDuckValue builder crs RawGeography{rawGeographyWKB, rawGeographyCRS} =
+  wkbDuckValue LogicalTypeGeography builder crs rawGeographyWKB rawGeographyCRS
+
+-- | Cast WKB bytes with a CRS to a type of the declared CRS. The first argument
+-- makes the type from a CRS: 'LogicalTypeGeometry' or 'LogicalTypeGeography'.
+-- The CRS of the value must be the declared CRS.
+wkbDuckValue :: (Maybe Text -> LogicalTypeRep) -> ValueBuilder -> Maybe Text -> BS.ByteString -> Maybe Text -> IO DuckDBV2ValueHandle
+wkbDuckValue spatialType ValueBuilder{builderFactory = factory, builderType = makeType} crs wkb valueCRS = do
+  when (valueCRS /= crs) $
+    throwInvalidArgument ("a " <> kind <> " value with " <> describeCRS valueCRS <> " cannot bind as a " <> kind <> " with " <> describeCRS crs)
+  bracket (makeType (spatialType crs)) destroyLogicalType \logical ->
+    bracket (blobDuckValue factory wkb) destroyValue \blob ->
       defaultCast factory blob logical
   where
+    kind = logicalTypeSQL (spatialType Nothing)
     describeCRS = maybe "no CRS" (("the CRS " <>) . quotedCRS)
 
 -- | Put a CRS between single quotes for an error message.
@@ -1928,6 +1984,16 @@ bytes. Import can normalize other input: big-endian WKB and EWKB become
 little-endian ISO WKB. It rejects collections with different Z/M member
 layouts. GeometryRegressionTests.hs covers result rebinding, top-level CRS
 casts, composite CRS mismatches, and nested typed NULLs.
+
+RawGeography and FieldGeography follow the same rules for GEOGRAPHY.
+rawGeographyDuckValue casts a BLOB of the bytes to the declared GEOGRAPHY type.
+DuckDB has the same CRS casts for GEOGRAPHY as for GEOMETRY, and the same
+binder error for another CRS. The BLOB cast to GEOGRAPHY also checks the range
+of each coordinate. For a longitude outside [-180, 180] or a latitude outside
+[-90, 90], the default cast raises "Invalid Input Error: Failed to cast value:
+Could not convert BLOB to GEOGRAPHY: coordinates are outside the canonical
+ranges ...". RawGeography has no DuckDBColumnType or ToDuckValue instance, for
+the reason above.
 -}
 
 -- | Cast the payload to VARIANT with the default cast of DuckDB. See
@@ -1966,8 +2032,10 @@ instance ToDuckValue Variant where
 -- Note [Nanosecond parameters].
 -- The C API cannot construct a nonempty object whose keys are all empty.
 -- DuckDB 2.0 treats that STRUCT type as a tuple and casts it to a VARIANT array.
--- A raw geometry without a CRS uses GEOMETRY. See Note [Raw GEOMETRY parameters].
--- A VARIANT cannot keep TYPE, UNION, MAP, ENUM, or the CRS of a geometry.
+-- A raw geometry without a CRS uses GEOMETRY, and a raw geography without a CRS
+-- uses GEOGRAPHY. See Note [Raw GEOMETRY parameters].
+-- A VARIANT cannot keep TYPE, UNION, MAP, ENUM, or the CRS of a geometry or a
+-- geography.
 -- Each of these payloads raises an error at each depth.
 variantPayloadType :: FieldValue -> IO (LogicalTypeRep, FieldValue)
 variantPayloadType value = case value of
@@ -2021,6 +2089,11 @@ variantPayloadType value = case value of
       ("the GEOMETRY value with the CRS " <> quotedCRS crs)
       "a VARIANT does not keep the CRS of a GEOMETRY"
   FieldGeometry{} -> pure (LogicalTypeGeometry Nothing, value)
+  FieldGeography RawGeography{rawGeographyCRS = Just crs} ->
+    rejectPayload
+      ("the GEOGRAPHY value with the CRS " <> quotedCRS crs)
+      "a VARIANT does not keep the CRS of a GEOGRAPHY"
+  FieldGeography{} -> pure (LogicalTypeGeography Nothing, value)
   FieldMap{} -> rejectPayload "a MAP value" "a VARIANT stores a MAP as a list of key and value objects"
   FieldEnum{} -> rejectPayload "an ENUM value" "a VARIANT stores an ENUM as its text"
   where

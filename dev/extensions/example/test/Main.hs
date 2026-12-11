@@ -250,6 +250,25 @@ tests paths =
               <> [["chunks", "3000", "8995500500", "2999"]]
           )
           []
+    , testCase "table in-out function" $
+        checkProcess
+          paths
+          [ "SELECT 'rows', word, n FROM haskell_repeat((SELECT 'a', 2::BIGINT)) ORDER BY n;"
+          , -- One input row gives more rows than one output chunk holds.
+            "SELECT 'chunks', count(*), sum(n) FROM haskell_repeat((SELECT 'x', 5000::BIGINT));"
+          ]
+          [["rows", "a", "1"], ["rows", "a", "2"], ["chunks", "5000", "12502500"]]
+          []
+    , testCase "collation" $
+        -- The binary order of 'b', 'A', and 'C' is A, C, b. The collation gives A, b, C.
+        checkProcess
+          paths
+          [ "SELECT 'equal', 'ABC' COLLATE haskell_ci = 'abc';"
+          , "SELECT 'sorted', s FROM (VALUES ('b'), ('A'), ('C')) AS t(s) ORDER BY s COLLATE haskell_ci;"
+          , "SELECT 'combined', 'ABC' COLLATE nfc.haskell_ci = 'abc';"
+          ]
+          [["equal", "true"], ["sorted", "A"], ["sorted", "b"], ["sorted", "C"], ["combined", "true"]]
+          []
     , testCase "column of the custom type" $
         checkProcess
           paths
@@ -259,6 +278,18 @@ tests paths =
           , "SELECT 'column', typeof(value), value FROM amounts;"
           ]
           [["column", "haskell_amount", "1"], ["column", "haskell_amount", "NULL"], ["column", "haskell_amount", "2"]]
+          []
+    , testCase "secret type" $
+        checkProcess
+          paths
+          [ "CREATE SECRET haskell_secret (TYPE haskell_token, TOKEN 'abc');"
+          , "SELECT 'secret', name, type, provider FROM duckdb_secrets() WHERE type = 'haskell_token';"
+          , "SELECT 'redacted', secret_string FROM duckdb_secrets() WHERE type = 'haskell_token';"
+          ]
+          [ ["true"]
+          , ["secret", "haskell_secret", "haskell_token", "config"]
+          , ["redacted", "name=haskell_secret;type=haskell_token;provider=config;serializable=true;scope;token=redacted"]
+          ]
           []
     , testCase "replacement scan" $
         checkProcess

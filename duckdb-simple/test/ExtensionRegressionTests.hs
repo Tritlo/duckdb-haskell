@@ -588,9 +588,11 @@ extensionRegressionTests =
           options <- Config.listConfigOptions conn
           let described get name = get <$> find ((== name) . Config.configOptionName) options
           described Config.configOptionDefault "haskell_described" @?= Just (Just "3")
-          -- progress_bar_time has no static default. After RESET its value is 2000.
-          described Config.configOptionDefault "progress_bar_time" @?= Just Nothing
+          -- DuckDB 2.1 gives progress_bar_time the static default 2000.
+          described Config.configOptionDefault "progress_bar_time" @?= Just (Just "2000")
           described Config.configOptionSetting "progress_bar_time" @?= Just (Just "2000")
+          -- enable_profiling has no static default.
+          described Config.configOptionDefault "enable_profiling" @?= Just Nothing
           -- enable_profiling has a NULL value until a write.
           described Config.configOptionSetting "enable_profiling" @?= Just Nothing
           -- getConfigOption shows the NULL value in the same way.
@@ -893,7 +895,10 @@ extensionRegressionTests =
           BS.writeFile path (BS.pack [1, 2, 3])
           FileSystem.withFileHandle conn path [FileSystem.FileFlagWrite, FileSystem.FileFlagCreateNew] FileSystem.fileHandleSize >>= (@?= 0)
           let exclusive = [FileSystem.FileFlagWrite, FileSystem.FileFlagCreate, FileSystem.FileFlagExclusiveCreate]
-          assertSqlError $ FileSystem.withFileHandle conn path exclusive (\_ -> pure ())
+          outcome <- try (FileSystem.withFileHandle conn path exclusive (\_ -> pure ()))
+          case outcome of
+            Left err -> sqlErrorType err @?= Just ErrorIOFileExists
+            Right () -> assertFailure "expected an existing-file error"
           removeFile path
           FileSystem.withFileHandle conn path exclusive \handle ->
             FileSystem.writeFileHandleBytes handle (BS.pack [7]) >>= (@?= 1)

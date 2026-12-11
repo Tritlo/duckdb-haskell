@@ -10,7 +10,8 @@
 -- Description : Register SQL objects with typed Haskell functions on the loading DuckDB host.
 --
 -- Each registration uses a function of "Database.DuckDB.Simple.Extension". The
--- module makes no native V2 call.
+-- secret type uses 'Extension.extensionTarget' with
+-- "Database.DuckDB.Simple.Secret". The module makes no native V2 call.
 module Advanced (register) where
 
 import Control.Exception (throwIO)
@@ -29,11 +30,13 @@ import Database.DuckDB.Simple.FromField (Field (..), FieldValue (..), FromField 
 import Database.DuckDB.Simple.Function (FunctionResult)
 import Database.DuckDB.Simple.LogicalRep (LogicalTypeId (LogicalTypeIdBigInt), LogicalTypeRep (..))
 import Database.DuckDB.Simple.Registration (Replacement (..), TypeDeclaration (..))
+import qualified Database.DuckDB.Simple.Secret as Secret
 import Database.DuckDB.Simple.ToField (DuckDBColumnType (..), ToDuckValue)
 import Database.DuckDB.Simple.Variant (Variant (..))
 
--- | Register an aggregate, a table function, a custom type, a replacement scan,
--- a COPY format, and a multi-file reader.
+-- | Register an aggregate, a table function, a table in-out function, a
+-- collation, a custom type, a replacement scan, a COPY format, a multi-file
+-- reader, and a secret type.
 register :: Extension -> IO ()
 register extension = do
   registerSum extension
@@ -51,10 +54,13 @@ register extension = do
       }
   registerArgumentTypes extension
   registerSquares extension
+  registerRepeat extension
+  Extension.createCollation extension "haskell_ci" True Text.toLower
   Extension.registerCustomType extension "haskell_amount" (TypeExpression "BIGINT")
   Extension.registerReplacementScan extension replaceMissing
   registerLines extension
   registerLineFiles extension
+  registerToken extension
 
 -- | Register the aggregate @haskell_sum(value)@. It adds the values that are
 -- not NULL. The step and the combine functions report overflow.
@@ -168,6 +174,14 @@ registerSquares extension =
     when (count < 0) $ throwIO (userError ("haskell_squares: the count is negative: " <> show count))
     pure [(n, n * n) | n <- [0 .. count - 1 :: Int64]]
 
+-- | Register the table in-out function @haskell_repeat(table)@ with the columns
+-- @word@ and @n@. Each input row @(word, times)@ gives @times@ rows, with @n@
+-- from 1 to @times@.
+registerRepeat :: Extension -> IO ()
+registerRepeat extension =
+  Extension.createTableInOutFunction extension "haskell_repeat" ["word", "n"] \(word, times) ->
+    pure [(word :: Text, i) | i <- [1 .. times :: Int64]]
+
 -- | Replace the unknown table @haskell_missing@ with a query. Reject the
 -- reserved name @haskell_reserved@. Ignore all other names.
 replaceMissing :: [Text] -> IO (Maybe Replacement)
@@ -203,6 +217,20 @@ registerLineFiles :: Extension -> IO ()
 registerLineFiles extension = do
   Extension.createTableFunction extension "haskell_read_line_file" ["value"] \(Only path) -> readLines (Text.unpack path)
   Extension.registerMultiFileFunction extension "haskell_read_lines" "haskell_read_line_file" Copy.defaultMultiFileOptions
+
+-- | Register the secret type @haskell_token@ with the default provider
+-- @config@. @CREATE SECRET@ stores the @token@ option and marks it redacted.
+registerToken :: Extension -> IO ()
+registerToken extension =
+  Secret.registerSecretTypeOn
+    (Extension.extensionTarget extension)
+    Secret.SecretType
+      { Secret.secretTypeName = "haskell_token"
+      , Secret.secretTypeProvider = "config"
+      , Secret.secretTypeDefault = True
+      , Secret.secretTypeParameters = [("token", TypeExpression "VARCHAR")]
+      , Secret.secretTypeCreate = \request -> pure (Secret.secretValues request, ["token"])
+      }
 
 -- | Read a file with one BIGINT value on each line. An empty line is NULL.
 -- Reject a number outside the BIGINT range before converting it to 'Int64'.

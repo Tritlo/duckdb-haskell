@@ -1,11 +1,118 @@
 # Migration notes
 
-## DuckDB 2.0.0 to 2.0.1
+## DuckDB 2.0.1 to 2.1.0
 
 | Native DuckDB | `duckdb-ffi` | `duckdb-simple` |
 | --- | --- | --- |
 | 2.0.0 | 2.0.0.0 | 1.0.0.0 |
 | 2.0.1 | 2.0.1.0 | 1.0.1.0 |
+| 2.1.0 | 2.1.0.0 | 1.1.0.0 |
+
+`duckdb-ffi` 2.1.0.0 and `duckdb-simple` 1.1.0.0 require exactly DuckDB 2.1.0.
+The headers come from upstream commit `3b0e3274`. Rebuild V2 clients and
+loadable extensions against the matching native library. The 548 retained C
+signatures are identical. The retained API adds
+the GEOGRAPHY type tag, `DuckDBTypeGeography`.
+
+### duckdb-ffi 2.0.1 to 2.1.0
+
+- DuckDB removes `duckdb_v2_str` and `duckdb_v2_identifier_t`. Each function
+  and callback that used them takes or gives a pointer and a byte length. For
+  example, `c_duckdb_v2_config_set_option_text config name nameLength value
+  valueLength scope err` takes two `ConstPtr CChar` and `DuckDBIdx` pairs. An
+  output text is a `Ptr (ConstPtr CChar)` and a `Ptr DuckDBIdx`.
+- `c_duckdb_v2_parse_sql` takes the byte length of the SQL text after the SQL
+  pointer.
+- Table functions and the COPY FROM side of copy functions scan with a data
+  source. Create it with `c_duckdb_v2_data_source_create`, set its callbacks
+  with the `c_duckdb_v2_data_source_set_*` functions, and attach it with
+  `c_duckdb_v2_table_function_set_data_source` or
+  `c_duckdb_v2_copy_from_set_data_source`. The scan callbacks of
+  `table_function` and `copy_from` are removed. The scan callbacks get data
+  source handles. For example, `c_duckdb_v2_data_source_exec_get_output_chunk`
+  replaces `c_duckdb_v2_table_function_exec_get_output_chunk`.
+- A cast takes two scalar functions. Build them with one parameter of the
+  source type and a return value of the target type. Set them with
+  `c_duckdb_v2_cast_function_set_function` and
+  `c_duckdb_v2_cast_function_set_try_function`. The exec callbacks use
+  `c_duckdb_v2_scalar_function_exec_get_arg` and
+  `c_duckdb_v2_scalar_function_exec_get_result` for input and output.
+- `c_duckdb_v2_file_system_open` takes an array of flags and an optional
+  metadata view. Create an owned metadata object to pass file hints. The
+  positioned read and write calls return their byte counts.
+- The width and scale of a DECIMAL are `uint32_t`, that is `Word32`. DuckDB
+  accepts widths up to the setting `max_decimal_width`. It stores a DECIMAL
+  wider than 38 digits as a BIGNUM.
+- `c_duckdb_v2_value_variant_to_value` gives the value that a VARIANT holds,
+  with its own type.
+- The V2 API has 916 functions. The new groups include secrets, crypto
+  providers, an instance object cache, virtual file systems and catalogs,
+  streaming operators and table in-out functions, and profiling information.
+- The function-table version in the extension header is still `2.0.0`, but the
+  function table layout changed. Package rebuilt extensions with a `v2.1.0`
+  footer. `dev/extensions/Pack.hs` writes this footer when
+  `duckdb-ffi/native.sha256` pins the 2.1.0 release archives.
+
+### duckdb-simple 1.0.1 to 1.1.0
+
+- The native string helpers of `Database.DuckDB.Simple.V2.Registration` take
+  and give a pointer and a byte length. `withText` lends a `ConstPtr CChar` and
+  a `DuckDBIdx`, `readText` copies them, and `outputText` reads a text output.
+  `withIdentifier` and `readIdentifier` are removed. For example, replace
+  `withIdentifier name (checked . c_duckdb_v2_scalar_function_set_name function)`
+  with
+  `withText name (\text textLength -> checked (c_duckdb_v2_scalar_function_set_name function text textLength))`.
+- `TableCallbacks` and `CopyFromCallbacks` keep their field names. Their scan
+  callbacks get the data source handles, for example
+  `DuckDBV2DataSourceExecInfoHandle` in place of
+  `DuckDBV2TableFunctionExecInfoHandle` or `DuckDBV2CopyFromExecInfoHandle`.
+  Use the `c_duckdb_v2_data_source_*` accessors in these callbacks.
+- `TableCallbacks` has two new fields, `tableToStringCallback` and
+  `tableMetricsCallback`, so a positional construction does not compile.
+  Construct the record with `tableCallbacks` and change fields with record
+  update.
+- A `registerCast` or `registerCastWith` callback takes the cast mode before
+  the scalar exec info and context. Replace the cast-specific getters with
+  the scalar exec getters. `registerCastWith` takes the source type, target
+  type, and optional implicit cast cost in place of its builder action.
+- Opening an existing file for exclusive creation raises `ErrorIOFileExists`.
+  Add this constructor to exhaustive matches on `ErrorType`.
+- The width and scale of `LogicalTypeDecimal` and `DecimalValue` are `Word32`.
+  They were `Word8`. A DECIMAL wider than 38 digits reads and binds exactly. A
+  width above `max_decimal_width` raises an `SQLError` of the type
+  `ErrorQueryBinder`.
+- `LogicalTypeIdGeography`, `LogicalTypeGeography`, and `FieldGeography` are
+  new constructors. Add them to exhaustive matches on `LogicalTypeId`,
+  `LogicalTypeRep`, and `FieldValue`. Read and bind a GEOGRAPHY value as
+  `RawGeography`. A GEOGRAPHY column does not read as `RawGeometry` or
+  `G.Geometry`, and a GEOMETRY column does not read as `RawGeography`.
+- The library reads VARIANT values with `duckdb_v2_value_variant_to_value`. It
+  runs no SQL and uses no helper connection or private instance for these
+  reads. Session settings, macros, and `max_expression_depth` do not change a
+  read. DuckDB converts at most 127 nested levels below the root. A deeper value
+  raises an Invalid Input Error.
+- `logicalTypeSQL` gives a collated VARCHAR as DuckDB 2.1 does, for example
+  `VARCHAR('nocase')`. It gave `VARCHAR`. It quotes the new keywords `auto`,
+  `defines`, `match_recognize`, and `subset`. Update code that compares this
+  text.
+- `progress_bar_time` has the static default 2000, so its
+  `configOptionDefault` is `Just "2000"`. It was `Nothing`.
+- `sum` over a UHUGEINT column gives a UHUGEINT and raises an error on
+  overflow. It gave a DOUBLE. Write `sum(c::DOUBLE)` for the old result type.
+- A failed cast of a LIST argument to a sized ARRAY parameter of a table
+  function raises an `SQLError` of the type `ErrorTypeConversion`. It raised
+  `ErrorInputInvalid`.
+- A filter pushdown callback gets two calls for `c BETWEEN 201 AND 203`: first
+  an AND of `c >= 201` and `c <= 203`, then the BETWEEN node. Do not accept the
+  BETWEEN node. For a BIGINT column, `TRY_CAST(c AS VARCHAR) = '203'` reaches
+  the callback as `c = 203`.
+- New functions: `createCollation`, `createTableInOutFunction`,
+  `Database.DuckDB.Simple.Secret`, `Database.DuckDB.Simple.ObjectCache`, and
+  `profilingInformation`. Table function stability, virtual columns, and bind
+  input columns work through the configure action of
+  `registerTableFunctionWith`. The changelog lists them.
+
+## DuckDB 2.0.0 to 2.0.1
 
 Rebuild V2 clients and loadable extensions against the matching native release.
 The 548 retained C signatures are identical. A dynamically linked Haskell

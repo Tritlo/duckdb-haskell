@@ -794,19 +794,20 @@ instance FromField Word where
       _ -> returnError Incompatible f ""
 
 -- | Reads DOUBLE, FLOAT, TINYINT to BIGINT, and DECIMAL. A BIGINT above 2^53
--- rounds as the cast to DOUBLE. See Note [DECIMAL as DOUBLE and FLOAT].
+-- rounds as the cast to DOUBLE. An out-of-range DECIMAL fails with
+-- 'ConversionFailed'. See Note [DECIMAL as DOUBLE and FLOAT].
 instance FromField Double where
   fromField f@Field{fieldValue} =
     case fieldValue of
       FieldDouble d -> pure d
       FieldFloat value -> pure (float2Double value)
       FieldInt i -> pure (fromIntegral i)
-      FieldDecimal value -> pure (decimalToDouble value)
+      FieldDecimal value -> finiteDecimalResult f (decimalToDouble value)
       FieldNull -> returnError UnexpectedNull f ""
       _ -> returnError Incompatible f ""
 
--- | Reads FLOAT, DOUBLE, TINYINT to BIGINT, and DECIMAL. A finite DOUBLE out of
--- the range of FLOAT fails with 'ConversionFailed'. See
+-- | Reads FLOAT, DOUBLE, TINYINT to BIGINT, and DECIMAL. A finite DOUBLE or
+-- DECIMAL out of the range of FLOAT fails with 'ConversionFailed'. See
 -- Note [DECIMAL as DOUBLE and FLOAT].
 instance FromField Float where
   fromField field@Field{fieldValue} =
@@ -816,12 +817,18 @@ instance FromField Float where
       -- in the same way. The library gives the nearest value independently
       -- of platform-specific native cast rounding.
       FieldInt i -> pure (int2Float (fromIntegral i))
-      FieldDecimal value -> pure (decimalToFloat value)
+      FieldDecimal value -> finiteDecimalResult field (decimalToFloat value)
       _ -> do
         d <- fromField field :: Conversion Double
         if not (isInfinite d || isNaN d) && isInfinite (double2Float d)
           then returnError ConversionFailed field "floating-point value out of bounds"
           else pure (double2Float d)
+
+-- | Reject overflow when a finite DECIMAL rounds to infinity.
+finiteDecimalResult :: (RealFloat a, Typeable a) => Field -> a -> Conversion a
+finiteDecimalResult field value
+  | isInfinite value = returnError ConversionFailed field "floating-point value out of bounds"
+  | otherwise = pure value
 
 {- Note [DECIMAL as DOUBLE and FLOAT]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

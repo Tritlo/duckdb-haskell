@@ -768,8 +768,8 @@ instance ToField IntervalValue
 instance ToField TimeWithZone
 
 -- | Bind the value as a DECIMAL with its own width and scale. DuckDB casts it
--- to the type of the parameter. A width outside 1 to 38, or a scale larger than
--- the width, raises an t'SQLError' of the type 'ErrorInputInvalid'. An integer
+-- to the type of the parameter. The width must be positive and within DuckDB's
+-- @max_decimal_width@ setting. The scale must be at most the width. An integer
 -- that the width cannot hold raises an t'SQLError' of the type
 -- 'ErrorTypeConversion'.
 instance ToField DecimalValue where
@@ -1839,16 +1839,19 @@ decimalDuckValue :: DuckDBV2FactoryHandle -> DecimalValue -> IO DuckDBV2ValueHan
 decimalDuckValue factory decimal@DecimalValue{decimalWidth, decimalScale, decimalInteger} = do
   when (decimalWidth < 1 || decimalScale > decimalWidth) $
     throwInvalidArgument "invalid DECIMAL width or scale"
-  when (abs decimalInteger >= 10 ^ decimalWidth) $ throwConversionError "DECIMAL value exceeds declared precision"
   if decimalWidth <= 38
     then do
+      checkPrecision
       huge <- integerToHugeInt decimalInteger
       with huge (\ptr -> output (c_duckdb_v2_value_create_decimal factory (ConstPtr ptr) (fromIntegral decimalWidth) (fromIntegral decimalScale)))
-    else
-      -- A value of 128 bits cannot hold a wider DECIMAL. The exact text of the
-      -- value casts to its type.
+    else bracket (logicalTypeFromRep factory (LogicalTypeDecimal decimalWidth decimalScale)) destroyLogicalType \logical -> do
+      -- DuckDB validates the width before the precision check or formatting.
+      checkPrecision
       bracket (textDuckValue factory (decimalText decimal)) destroyValue \text ->
-        bracket (logicalTypeFromRep factory (LogicalTypeDecimal decimalWidth decimalScale)) destroyLogicalType (defaultCast factory text)
+        defaultCast factory text logical
+  where
+    checkPrecision =
+      when (abs decimalInteger >= 10 ^ decimalWidth) $ throwConversionError "DECIMAL value exceeds declared precision"
 
 -- | The exact SQL text of a DECIMAL value, for example @-1.50@.
 decimalText :: DecimalValue -> Text

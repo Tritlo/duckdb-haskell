@@ -1303,6 +1303,7 @@ valueRegressionTests =
         assertRangeError (query conn "SELECT ?" (Only (DecimalValue 2 1 100)) :: IO [Only DecimalValue])
         forM_ [DecimalValue 2 3 1, DecimalValue 0 0 0] \decimal ->
           assertInputError (query conn "SELECT ?" (Only decimal) :: IO [Only DecimalValue])
+        assertSqlErrorType ErrorQueryBinder (query conn "SELECT ?" (Only (DecimalValue maxBound 0 1)) :: IO [Only DecimalValue])
         (query conn "SELECT ?" (Only (Nothing :: Maybe DecimalValue)) :: IO [Only (Maybe DecimalValue)]) >>= (@?= [Only Nothing])
     , testCase "a Map binds as a MAP parameter in each SQL form" $ withConnection ":memory:" \conn -> do
         let pairs = Map.fromList [("a", 1), ("b", 2)] :: Map.Map Text Int64
@@ -1595,6 +1596,8 @@ valueRegressionTests =
         query conn "SELECT typeof(?), ?::VARCHAR, ?::VARCHAR" (FieldDecimal wide, FieldDecimal wide, FieldDecimal negative)
           >>= (@?= [("DECIMAL(50,2)" :: Text, "123456789012345678901234567890123456789012.34" :: Text, "-0.500000000000000000000000000000" :: Text)])
         query_ conn "SELECT 1.5::DECIMAL(50,2), (-0.5)::DECIMAL(60,30)" >>= (@?= [(1.5 :: Double, -0.5 :: Double)])
+        assertConversionError (query_ conn "SELECT ('2' || repeat('0', 308))::DECIMAL(309,0)" :: IO [Only Double])
+        assertConversionError (query_ conn "SELECT ('4' || repeat('0', 38))::DECIMAL(39,0)" :: IO [Only Float])
         query_ conn "SELECT 1.5::DECIMAL(50,2)::VARIANT, [1.5::DECIMAL(40,1)]"
           >>= (@?= [(Variant (FieldDecimal (DecimalValue 50 2 150)), FieldList [FieldDecimal (DecimalValue 40 1 15)])])
     , testCase "DECIMAL and ENUM columns decode at each storage width" $ withConnection ":memory:" \conn -> do

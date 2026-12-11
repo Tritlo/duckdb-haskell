@@ -1,9 +1,9 @@
 {
-  "commit": "c3bea7d613bd28a9ef7408b12d55e2134ba2e83a",
+  "commit": "3b0e3274be8ab4a2d651664a90259d6ec9644765",
   "ref": "v2.1.0",
   "repository": "https://github.com/duckdb/duckdb",
   "source_archive": {
-    "sha256": "e68171d670d568835b0deb0e1b842d441229330a72b711fc337b7594491483df",
-    "url": "https://codeload.github.com/duckdb/duckdb/tar.gz/c3bea7d613bd28a9ef7408b12d55e2134ba2e83a"
+    "sha256": "f2397d6491a2a4f2278a1b13eb28fda1ae38e7ab6bc42080a70e513935c3b882",
+    "url": "https://codeload.github.com/duckdb/duckdb/tar.gz/3b0e3274be8ab4a2d651664a90259d6ec9644765"
   }
 }

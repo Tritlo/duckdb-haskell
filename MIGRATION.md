@@ -9,9 +9,9 @@
 | 2.1.0 | 2.1.0.0 | 1.1.0.0 |
 
 `duckdb-ffi` 2.1.0.0 and `duckdb-simple` 1.1.0.0 require exactly DuckDB 2.1.0.
-The headers come from upstream commit `c3bea7d6`, the base of the 2.1.0
-release. Rebuild V2 clients and loadable extensions against this native
-release. The 548 retained C signatures are identical. The retained API adds
+The headers come from upstream commit `3b0e3274`. Rebuild V2 clients and
+loadable extensions against the matching native library. The 548 retained C
+signatures are identical. The retained API adds
 the GEOGRAPHY type tag, `DuckDBTypeGeography`.
 
 ### duckdb-ffi 2.0.1 to 2.1.0
@@ -31,14 +31,23 @@ the GEOGRAPHY type tag, `DuckDBTypeGeography`.
   `table_function` and `copy_from` are removed. The scan callbacks get data
   source handles. For example, `c_duckdb_v2_data_source_exec_get_output_chunk`
   replaces `c_duckdb_v2_table_function_exec_get_output_chunk`.
+- A cast takes two scalar functions. Build them with one parameter of the
+  source type and a return value of the target type. Set them with
+  `c_duckdb_v2_cast_function_set_function` and
+  `c_duckdb_v2_cast_function_set_try_function`. The exec callbacks use
+  `c_duckdb_v2_scalar_function_exec_get_arg` and
+  `c_duckdb_v2_scalar_function_exec_get_result` for input and output.
+- `c_duckdb_v2_file_system_open` takes an array of flags and an optional
+  metadata view. Create an owned metadata object to pass file hints. The
+  positioned read and write calls return their byte counts.
 - The width and scale of a DECIMAL are `uint32_t`, that is `Word32`. DuckDB
   accepts widths up to the setting `max_decimal_width`. It stores a DECIMAL
   wider than 38 digits as a BIGNUM.
 - `c_duckdb_v2_value_variant_to_value` gives the value that a VARIANT holds,
   with its own type.
-- The V2 API has 748 functions. The new groups are secrets, crypto providers,
-  an instance object cache, streaming operators and table in-out functions,
-  profiling information, virtual columns, and owned statistics.
+- The V2 API has 916 functions. The new groups include secrets, crypto
+  providers, an instance object cache, virtual file systems and catalogs,
+  streaming operators and table in-out functions, and profiling information.
 - The function-table version in the extension header is still `2.0.0`, but the
   function table layout changed. Package rebuilt extensions with a `v2.1.0`
   footer. `dev/extensions/Pack.hs` writes this footer when
@@ -62,6 +71,12 @@ the GEOGRAPHY type tag, `DuckDBTypeGeography`.
   `tableMetricsCallback`, so a positional construction does not compile.
   Construct the record with `tableCallbacks` and change fields with record
   update.
+- A `registerCast` or `registerCastWith` callback takes the cast mode before
+  the scalar exec info and context. Replace the cast-specific getters with
+  the scalar exec getters. `registerCastWith` takes the source type, target
+  type, and optional implicit cast cost in place of its builder action.
+- Opening an existing file for exclusive creation raises `ErrorIOFileExists`.
+  Add this constructor to exhaustive matches on `ErrorType`.
 - The width and scale of `LogicalTypeDecimal` and `DecimalValue` are `Word32`.
   They were `Word8`. A DECIMAL wider than 38 digits reads and binds exactly. A
   width above `max_decimal_width` raises an `SQLError` of the type

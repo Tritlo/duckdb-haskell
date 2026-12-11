@@ -1,4 +1,4 @@
 180790f390b781089548f87eef645ec3037a3c62cbbd3270f18e51468029c5e2  generated/Database/DuckDB/FFI.hs
-2d18111d8331543f625c1cfabaa18282bbe33d670bb6af5837b509cba268f584  generated/Database/DuckDB/FFI/V2.hs
+e74e869fc6b09be2d1b53cf73aadf3d4298fed23075113d70180f069a0953c88  generated/Database/DuckDB/FFI/V2.hs
 6a90a8786d4dac9590132b8821fa1471a628db75e317de8f7b231aa22493d466  generated/abi-checks.c
-e7d75bacfeb046713026a2165aa50066d4f76ebf454348a678d9a49657b61d16  generated/abi-checks-v2.c
+8f220a73be19aa90f70f28d9c59c009d35b09e60b917106d162f118c381bf0c2  generated/abi-checks-v2.c

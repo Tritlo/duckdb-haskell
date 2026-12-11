@@ -35,6 +35,7 @@ import V2Test (
   outputView,
   readArgument,
   readIntegers,
+  withCastScalar,
   withConnection,
   withFactory,
   withHandle,
@@ -217,63 +218,76 @@ testCastCallbacks :: IO ()
 testCastCallbacks = do
   failures <- newIORef []
   casts <- newIORef 0
-  allocaBytes 1 $ \user -> do
-    let cast info _context err = callbackGuard failures err $ do
-          countCall casts
-          output (c_duckdb_v2_cast_function_exec_get_user_data info) >>= (@?= user)
-          count <- output (c_duckdb_v2_cast_function_exec_get_row_count info)
-          input <- output (c_duckdb_v2_cast_function_exec_get_input info)
-          result <- output (c_duckdb_v2_cast_function_exec_get_output info)
-          shiftBigints count input result 100
-        unwrap info _context err = callbackGuard failures err $ do
-          count <- output (c_duckdb_v2_scalar_function_exec_get_row_count info)
-          input <- output (c_duckdb_v2_scalar_function_exec_get_arg info 0)
-          result <- output (c_duckdb_v2_scalar_function_exec_get_result info)
-          shiftBigints count input result 0
-    bracket
-      (DuckDBV2CastFunctionExecCallbackFn <$> toFunPtr (DuckDBV2CastFunctionExecCallbackFn_Aux cast))
-      (freeHaskellFunPtr . getField @"unwrap")
-      $ \castPtr ->
-        bracket
-          (DuckDBV2ScalarFunctionExecCallbackFn <$> toFunPtr (DuckDBV2ScalarFunctionExecCallbackFn_Aux unwrap))
-          (freeHaskellFunPtr . getField @"unwrap")
-          $ \unwrapPtr ->
-            withConnection $ \conn -> withFactory conn $ \factory -> withType factory "BIGINT" $ \ty -> do
-              -- Register an alias of BIGINT, a function that takes the alias, and a cast from BIGINT to the alias.
-              let register typeName functionName cost = withView typeName $ \name nameLen -> do
-                    withHandle (c_duckdb_v2_custom_type_create factory) c_duckdb_v2_custom_type_destroy $ \custom -> do
-                      checked (c_duckdb_v2_custom_type_set_name custom name nameLen)
-                      checked (c_duckdb_v2_custom_type_set_base_type custom ty)
-                      checked (c_duckdb_v2_connection_register_custom_type conn custom)
-                    withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty name nameLen) c_duckdb_v2_logical_type_destroy $ \alias -> do
-                      withHandle (c_duckdb_v2_scalar_function_create factory) c_duckdb_v2_scalar_function_destroy $ \function -> do
-                        withView functionName $ \view viewLen -> checked (c_duckdb_v2_scalar_function_set_name function view viewLen)
-                        signature <- output (c_duckdb_v2_scalar_function_get_signature function)
-                        withView "v" $ \view viewLen ->
-                          checked (c_duckdb_v2_function_signature_add_parameter signature view viewLen alias (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
-                        checked (c_duckdb_v2_function_signature_set_return_type signature ty)
-                        checked (c_duckdb_v2_scalar_function_set_exec_callback function unwrapPtr)
-                        checked (c_duckdb_v2_connection_register_scalar_function conn function)
-                      withHandle (c_duckdb_v2_cast_function_create factory) c_duckdb_v2_cast_function_destroy $ \function -> do
-                        checked (c_duckdb_v2_cast_function_set_source_type function ty)
-                        checked (c_duckdb_v2_cast_function_set_target_type function alias)
-                        checked (c_duckdb_v2_cast_function_set_exec_callback function castPtr)
-                        with (borrowedOpaque user) $ \opaque -> checked (c_duckdb_v2_cast_function_set_user_data function opaque)
-                        checked (c_duckdb_v2_cast_function_set_implicit_cast_cost function cost)
-                        checked (c_duckdb_v2_connection_register_cast_function conn function)
-              register "v2_loose" "v2_take_loose" 0
-              register "v2_strict" "v2_take_strict" (-1)
-              withResult conn "SELECT v2_take_loose(i) FROM range(3) t(i)" $ \result ->
-                readIntegers result >>= (@?= [Just 100, Just 101, Just 102])
-              withStatement conn "SELECT v2_take_strict(i) FROM range(3) t(i)" $ \statement -> alloca $ \slot -> do
-                poke slot (coerce nullPtr)
-                flip finally (c_duckdb_v2_result_destroy slot) $ do
-                  code <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 slot nullPtr
-                  assertBool "a negative cost does not apply the cast implicitly" (code /= DuckDBV2ErrorNone)
-              withResult conn "SELECT v2_take_strict(CAST(i AS v2_strict)) FROM range(3) t(i)" $ \result ->
-                readIntegers result >>= (@?= [Just 100, Just 101, Just 102])
+  released <- newIORef 0
+  let release _ = countCall released
+  allocaBytes 1 $ \user -> bracket
+    (DuckDBV2OpaqueDestroyFn <$> toFunPtr (DuckDBV2OpaqueDestroyFn_Aux release))
+    (freeHaskellFunPtr . getField @"unwrap")
+    $ \releasePtr -> do
+      let cast info _context err = callbackGuard failures err $ do
+            countCall casts
+            output (c_duckdb_v2_scalar_function_exec_get_user_data info) >>= (@?= user)
+            readIORef released >>= (@?= 0)
+            count <- output (c_duckdb_v2_scalar_function_exec_get_row_count info)
+            input <- output (c_duckdb_v2_scalar_function_exec_get_arg info 0)
+            result <- output (c_duckdb_v2_scalar_function_exec_get_result info)
+            shiftBigints count input result 100
+          unwrap info _context err = callbackGuard failures err $ do
+            count <- output (c_duckdb_v2_scalar_function_exec_get_row_count info)
+            input <- output (c_duckdb_v2_scalar_function_exec_get_arg info 0)
+            result <- output (c_duckdb_v2_scalar_function_exec_get_result info)
+            shiftBigints count input result 0
+      bracket
+        (DuckDBV2ScalarFunctionExecCallbackFn <$> toFunPtr (DuckDBV2ScalarFunctionExecCallbackFn_Aux cast))
+        (freeHaskellFunPtr . getField @"unwrap")
+        $ \castPtr ->
+          bracket
+            (DuckDBV2ScalarFunctionExecCallbackFn <$> toFunPtr (DuckDBV2ScalarFunctionExecCallbackFn_Aux unwrap))
+            (freeHaskellFunPtr . getField @"unwrap")
+            $ \unwrapPtr ->
+              withConnection $ \conn -> withFactory conn $ \factory -> withType factory "BIGINT" $ \ty -> do
+                -- Register an alias of BIGINT, a function that takes the alias, and a cast from BIGINT to the alias.
+                let register typeName functionName cost = withView typeName $ \name nameLen -> do
+                      withHandle (c_duckdb_v2_custom_type_create factory) c_duckdb_v2_custom_type_destroy $ \custom -> do
+                        checked (c_duckdb_v2_custom_type_set_name custom name nameLen)
+                        checked (c_duckdb_v2_custom_type_set_base_type custom ty)
+                        checked (c_duckdb_v2_connection_register_custom_type conn custom)
+                      withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty name nameLen) c_duckdb_v2_logical_type_destroy $ \alias -> do
+                        withHandle (c_duckdb_v2_scalar_function_create factory) c_duckdb_v2_scalar_function_destroy $ \function -> do
+                          withView functionName $ \view viewLen -> checked (c_duckdb_v2_scalar_function_set_name function view viewLen)
+                          signature <- output (c_duckdb_v2_scalar_function_get_signature function)
+                          withView "v" $ \view viewLen ->
+                            checked (c_duckdb_v2_function_signature_add_parameter signature view viewLen alias (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+                          checked (c_duckdb_v2_function_signature_set_return_type signature ty)
+                          checked (c_duckdb_v2_scalar_function_set_exec_callback function unwrapPtr)
+                          checked (c_duckdb_v2_connection_register_scalar_function conn function)
+                        withHandle (c_duckdb_v2_cast_function_create factory) c_duckdb_v2_cast_function_destroy $ \function -> do
+                          checked (c_duckdb_v2_cast_function_set_source_type function ty)
+                          checked (c_duckdb_v2_cast_function_set_target_type function alias)
+                          checked (c_duckdb_v2_cast_function_set_implicit_cast_cost function cost)
+                          withCastScalar factory ty alias castPtr $ \scalar -> do
+                            with (DuckDBV2Opaque user releasePtr (DuckDBV2OpaqueEqualsFn nullFunPtr)) $ \opaque ->
+                              checked (c_duckdb_v2_scalar_function_set_user_data scalar opaque)
+                            checked (c_duckdb_v2_cast_function_set_function function scalar)
+                            checked (c_duckdb_v2_cast_function_set_try_function function scalar)
+                          checked (c_duckdb_v2_connection_register_cast_function conn function)
+                register "v2_loose" "v2_take_loose" 0
+                register "v2_strict" "v2_take_strict" (-1)
+                withResult conn "SELECT v2_take_loose(i) FROM range(3) t(i)" $ \result ->
+                  readIntegers result >>= (@?= [Just 100, Just 101, Just 102])
+                withStatement conn "SELECT v2_take_strict(i) FROM range(3) t(i)" $ \statement -> alloca $ \slot -> do
+                  poke slot (coerce nullPtr)
+                  flip finally (c_duckdb_v2_result_destroy slot) $ do
+                    code <- c_duckdb_v2_statement_execute conn statement (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0 slot nullPtr
+                    assertBool "a negative cost does not apply the cast implicitly" (code /= DuckDBV2ErrorNone)
+                withResult conn "SELECT v2_take_strict(CAST(i AS v2_strict)) FROM range(3) t(i)" $ \result ->
+                  readIntegers result >>= (@?= [Just 100, Just 101, Just 102])
+                withResult conn "SELECT v2_take_strict(TRY_CAST(i AS v2_strict)) FROM range(3) t(i)" $ \result ->
+                  readIntegers result >>= (@?= [Just 100, Just 101, Just 102])
   readIORef failures >>= (@?= [])
   readIORef casts >>= assertBool "the cast callback was invoked" . (> 0)
+  -- Each registration keeps one copy of the user data shared by both scalar definitions.
+  readIORef released >>= (@?= 2)
 
 testCustomOption :: IO ()
 testCustomOption = do
@@ -412,9 +426,9 @@ testCastFailure :: IO ()
 testCastFailure = do
   failures <- newIORef []
   let cast info _context err = callbackGuard failures err $ do
-        count <- output (c_duckdb_v2_cast_function_exec_get_row_count info)
-        values <- output (c_duckdb_v2_cast_function_exec_get_input info) >>= readArgument count
-        result <- output (c_duckdb_v2_cast_function_exec_get_output info)
+        count <- output (c_duckdb_v2_scalar_function_exec_get_row_count info)
+        values <- output (c_duckdb_v2_scalar_function_exec_get_arg info 0) >>= readArgument count
+        result <- output (c_duckdb_v2_scalar_function_exec_get_result info)
         raw <- output (c_duckdb_v2_vector_get_data_mutable result)
         zipWithM_ (pokeElemOff (coerce raw)) [0 ..] values
         validity <- output (c_duckdb_v2_vector_flat_get_validity_mutable result)
@@ -422,7 +436,7 @@ testCastFailure = do
           when (value == 2) (peekElemOff validity (row `div` 64) >>= pokeElemOff validity (row `div` 64) . (`clearBit` (row `mod` 64)))
         when (2 `elem` values) (failOnPurpose "cast")
   bracket
-    (DuckDBV2CastFunctionExecCallbackFn <$> toFunPtr (DuckDBV2CastFunctionExecCallbackFn_Aux cast))
+    (DuckDBV2ScalarFunctionExecCallbackFn <$> toFunPtr (DuckDBV2ScalarFunctionExecCallbackFn_Aux cast))
     (freeHaskellFunPtr . getField @"unwrap")
     $ \castPtr ->
       withConnection $ \conn -> withFactory conn $ \factory -> withType factory "BIGINT" $ \ty -> withView "v2_guarded" $ \name nameLen -> do
@@ -434,7 +448,9 @@ testCastFailure = do
           withHandle (c_duckdb_v2_cast_function_create factory) c_duckdb_v2_cast_function_destroy $ \function -> do
             checked (c_duckdb_v2_cast_function_set_source_type function ty)
             checked (c_duckdb_v2_cast_function_set_target_type function alias)
-            checked (c_duckdb_v2_cast_function_set_exec_callback function castPtr)
+            withCastScalar factory ty alias castPtr $ \scalar -> do
+              checked (c_duckdb_v2_cast_function_set_function function scalar)
+              checked (c_duckdb_v2_cast_function_set_try_function function scalar)
             checked (c_duckdb_v2_connection_register_cast_function conn function)
         let casts sql = withResult conn sql readIntegers
         casts "SELECT CAST(i AS v2_guarded)::BIGINT FROM range(2) t(i)" >>= (@?= [Just 0, Just 1])
@@ -506,7 +522,7 @@ testRegistrationFailures = do
     (freeHaskellFunPtr . getField @"unwrap")
     $ \executePtr ->
       bracket
-        (DuckDBV2CastFunctionExecCallbackFn <$> toFunPtr (DuckDBV2CastFunctionExecCallbackFn_Aux cast))
+        (DuckDBV2ScalarFunctionExecCallbackFn <$> toFunPtr (DuckDBV2ScalarFunctionExecCallbackFn_Aux cast))
         (freeHaskellFunPtr . getField @"unwrap")
         $ \castPtr ->
           withInstance $ \other -> withConnection $ \conn -> withFactory conn $ \factory -> withType factory "BIGINT" $ \ty ->
@@ -531,11 +547,13 @@ testRegistrationFailures = do
                       c_duckdb_v2_connection_register_scalar_function conn function nullPtr
                 withView "v2_registered_type" $ \name nameLen -> do
                   withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty name nameLen) c_duckdb_v2_logical_type_destroy $ \alias ->
-                    eachPartRequired ["source type", "target type", "exec callback", "concrete type", "own factory"] $ \omitted ->
+                    eachPartRequired ["source type", "target type", "CAST scalar", "TRY_CAST scalar", "concrete type", "own factory"] $ \omitted ->
                       withHandle (c_duckdb_v2_cast_function_create (creator omitted)) c_duckdb_v2_cast_function_destroy $ \function -> do
                         unless (omitted == "source type") $ checked (c_duckdb_v2_cast_function_set_source_type function (concrete omitted))
                         unless (omitted == "target type") $ checked (c_duckdb_v2_cast_function_set_target_type function alias)
-                        unless (omitted == "exec callback") $ checked (c_duckdb_v2_cast_function_set_exec_callback function castPtr)
+                        withCastScalar (creator omitted) ty alias castPtr $ \scalar -> do
+                          unless (omitted == "CAST scalar") $ checked (c_duckdb_v2_cast_function_set_function function scalar)
+                          unless (omitted == "TRY_CAST scalar") $ checked (c_duckdb_v2_cast_function_set_try_function function scalar)
                         c_duckdb_v2_connection_register_cast_function conn function nullPtr
                   eachPartRequired ["name", "base type", "concrete type", "own factory"] $ \omitted ->
                     withHandle (c_duckdb_v2_custom_type_create (creator omitted)) c_duckdb_v2_custom_type_destroy $ \custom -> do

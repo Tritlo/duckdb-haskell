@@ -540,7 +540,7 @@ checkTyped batches =
       pure [(n, label "row" n) | n <- [0 .. count - 1 :: Int64]]
     registerCustomType conn "leak_tag" (TypeExpression "VARCHAR")
     -- Each cycle fails the cast, so that the error path of the callback runs.
-    R.registerCast conn (TypeExpression "BIGINT") (TypeExpression "leak_tag") Nothing \_ _ -> throwIO (userError "leak cast refused the value")
+    R.registerCast conn (TypeExpression "BIGINT") (TypeExpression "leak_tag") Nothing \_ _ _ -> throwIO (userError "leak cast refused the value")
     let cycleTyped = do
           scalar <- query_ conn "SELECT sum(length(leak_text(i)))::BIGINT, sum(leak_double(i))::BIGINT FROM range(5000) t(i)"
           unless (scalar == [(labelLength "row", 2 * sum numbers)]) (fail "wrong typed scalar result")

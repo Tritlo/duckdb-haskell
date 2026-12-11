@@ -895,7 +895,10 @@ extensionRegressionTests =
           BS.writeFile path (BS.pack [1, 2, 3])
           FileSystem.withFileHandle conn path [FileSystem.FileFlagWrite, FileSystem.FileFlagCreateNew] FileSystem.fileHandleSize >>= (@?= 0)
           let exclusive = [FileSystem.FileFlagWrite, FileSystem.FileFlagCreate, FileSystem.FileFlagExclusiveCreate]
-          assertSqlError $ FileSystem.withFileHandle conn path exclusive (\_ -> pure ())
+          outcome <- try (FileSystem.withFileHandle conn path exclusive (\_ -> pure ()))
+          case outcome of
+            Left err -> sqlErrorType err @?= Just ErrorIOFileExists
+            Right () -> assertFailure "expected an existing-file error"
           removeFile path
           FileSystem.withFileHandle conn path exclusive \handle ->
             FileSystem.writeFileHandleBytes handle (BS.pack [7]) >>= (@?= 1)

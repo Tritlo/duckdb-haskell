@@ -250,7 +250,7 @@ geometryArgumentTests =
     , testCase "a registration cannot declare a custom CRS of the connection" $
         withConnection ":memory:" \grid -> do
           try
-            ( R.registerCast grid (R.StructuredType (LogicalTypeGeometry (Just "local grid"))) (R.TypeExpression "BLOB") Nothing \info _ -> writeNullRows info
+            ( R.registerCast grid (R.StructuredType (LogicalTypeGeometry (Just "local grid"))) (R.TypeExpression "BLOB") Nothing \_ info _ -> writeNullRows info
             )
             >>= \case
               Left SQLError{sqlErrorMessage} ->
@@ -333,7 +333,7 @@ instance FromField PlainGeometry where
 nullCast :: Connection -> R.TypeDeclaration -> R.TypeDeclaration -> IO (IORef Int)
 nullCast conn source target = do
   calls <- newIORef 0
-  R.registerCast conn source target Nothing \info _ -> do
+  R.registerCast conn source target Nothing \_ info _ -> do
     atomicModifyIORef' calls (\count -> (count + 1, ()))
     writeNullRows info
   pure calls

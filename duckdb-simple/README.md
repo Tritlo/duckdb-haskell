@@ -120,8 +120,10 @@ withEnvironment $ \environment ->
   table inputs for one scoped prepared-statement action. The caller retains the
   collections.
 
-The pinned V2 API does not expose custom file-system registration or collation
-lookup. `createCollation` registers a collation as a scalar function in the
+Use `Database.DuckDB.FFI.V2` to register a virtual file system or a crypto
+provider. A crypto provider replaces DuckDB's ciphers, hashes, HMAC, and random
+bytes. An error in the provider can make encrypted data weak or unreadable.
+`createCollation` registers a collation as a scalar function in the
 schema `collations`. DuckDB 2.0 rejects an ARRAY type with zero elements. An empty LIST is
 valid. The direct `query_` and `execute_` paths support statements that expand
 during parsing, including dynamic PIVOT. Prepared dynamic PIVOT supports
@@ -720,14 +722,14 @@ columns raises an `SQLError` with the text `column index N out of bounds`.
 
 An exception in a registered Haskell function, for example one registered with
 `createFunction`, fails the statement that runs the function. That statement
-raises an `SQLError`. An `SQLError` with a type keeps its type, and its text
-gets one prefix. For example, a function that runs a failing query on another
-connection fails the outer statement with `ErrorTypeConversion` and the text
+raises an `SQLError`. An `SQLError` with a type usually keeps its type, and its
+text gets one prefix. A function that runs a failing query on another
+connection can fail the outer statement with `ErrorTypeConversion` and the text
 `Conversion Error: ...` of the inner query, and a check of the library in a
 result, for example a time of day after 24:00:00, keeps its type
-`ErrorTypeConversion`. A failed cast is the exception: it gives
-`ErrorTypeMismatch` (see below). Each other exception, an `SQLError` with no
-type, and an `SQLError` of one of the 16 types below give `ErrorInputInvalid`
+`ErrorTypeConversion`. Failed casts give `ErrorTypeMismatch` (see below).
+Each other exception, an `SQLError` with no
+type, and an `SQLError` of one of the types below give `ErrorInputInvalid`
 and the text `Invalid Input Error: ` followed by the message of the exception:
 the message of an `SQLError`, the text of a `userError`, or the
 `displayException` text of another exception. An argument that does not convert
@@ -738,7 +740,7 @@ function. For an aggregate or a table function, the text names the function
 after the prefix, for example `duckdb-simple: tf_int: argument arg0 ...`. DuckDB
 ignores an exception of a log sink.
 
-These 16 types do not pass through a callback:
+These types become `ErrorInputInvalid`:
 
 - `ErrorQueryBinder`, `ErrorDatabaseCatalog`, `ErrorResourceConnection`,
   `ErrorQueryParameterNotAllowed`, `ErrorQueryParser`,
@@ -748,47 +750,23 @@ These 16 types do not pass through a callback:
   transaction after them, and a callback raises during the execution.
 - `ErrorRuntimeInternal` and `ErrorRuntimeFatal`. DuckDB can invalidate the
   database after them.
-- `ErrorApi`, `ErrorIOFileNotFound`, `ErrorIOReadFailure`, `ErrorIOEof`,
-  `ErrorInputParameterInvalid`, `ErrorInputMetadataDeferred`, and
+- `ErrorApi`, `ErrorInputParameterInvalid`, `ErrorInputMetadataDeferred`, and
   `ErrorIONetwork`. DuckDB cannot raise them again with their own type.
+
+`ErrorIOReadFailure` and `ErrorIOEof` become `ErrorIOGeneral` when they pass
+through a callback.
 
 When an error of a callback fails a statement in an explicit transaction, DuckDB
 aborts that transaction, also under the setting
 `SYNTACTIC_ERRORS_DO_NOT_INVALIDATE`: [User-Defined
 Functions](#user-defined-functions) gives what this means for a `COMMIT`.
 
-An exception in the callback of `registerCast` in
-`Database.DuckDB.Simple.V2.Registration` fails the cast with an `SQLError` of
-the type `ErrorTypeMismatch`, also an `SQLError` with another type. Its message
-is `Mismatch Type Error: ` and the text of the exception. When DuckDB casts a
-constant through the cast while it binds the query, for example the INTEGER
-literal of `range(10)` with a cast from INTEGER to BIGINT, the error has the
-type `ErrorInputInvalid` and the text `Failed to cast value: ` before the text
-of the exception, and the database stays usable. The type `ErrorTypeMismatch`
-is the same for each pair of types.
-DuckDB plans casts between some pairs of types as casts that cannot fail,
-including registered casts. Examples are casts to VARCHAR, including
-from an ENUM, a LIST, or a STRUCT, and a widening cast such as INTEGER to
-BIGINT or FLOAT to DOUBLE.
-For such a cast, DuckDB changes an error of the type `ErrorInputInvalid`,
-`ErrorInputOutOfRange`, or `ErrorTypeConversion` to an INTERNAL error. It does
-the same for an error type that it does not map, for example `ErrorApi`. An
-INTERNAL error during the execution of a query invalidates the database. Then
-each statement on each connection of the database fails until a new instance
-opens the database. An error of the type `ErrorTypeMismatch` keeps the database
-usable, and it aborts an explicit transaction. In `TRY_CAST`, DuckDB discards
-the error and keeps the rows that the callback wrote, so the callback must write
-each row, for example NULL for a failed row. `TRY(CAST(...))` raises the error,
-because `TRY` catches only the types `ErrorInputInvalid`,
-`ErrorInputOutOfRange`, and `ErrorTypeConversion`. DuckDB still plans such a
-cast as one that cannot fail, so it can run the cast for a row that another
-condition of the query excludes, for example in
-`WHERE c < 2500 AND CAST(c AS VARCHAR) <> 'x'`. Use a guard in a CASE
-expression to exclude rows from the cast, for example
-`CASE WHEN d <> 0 THEN CAST(c AS VARCHAR) <> 'x' ELSE false END`. A cast that a
-program registers with the native API of `duckdb-ffi` also gets the INTERNAL error for such a pair and such an error
-type. A V2 cast can report the code `DUCKDB_V2_ERROR_TYPE_MISMATCH` in their
-place.
+An exception in a `registerCast` callback raises `ErrorTypeMismatch`, including
+an `SQLError` with another type. This error aborts an explicit transaction, and
+the database stays usable. `TRY(CAST(...))` raises it as well. In `TRY_CAST`,
+DuckDB keeps the rows that the callback wrote and discards the error. Write
+NULL to the rows that cannot convert and finish writing the batch before
+raising the error. Some result types start with zero values for unwritten rows.
 
 An asynchronous exception, for example from `timeout` or Ctrl-C, cancels a
 running query. The library interrupts DuckDB, waits until the native call

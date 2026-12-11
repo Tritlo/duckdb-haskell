@@ -43,7 +43,7 @@ refuses to overwrite any existing output. Remove an old output explicitly
 before packaging it again.
 
 The 534-byte suffix follows the pinned DuckDB
-[`scripts/append_metadata.cmake`](https://github.com/duckdb/duckdb/blob/c3bea7d613bd28a9ef7408b12d55e2134ba2e83a/scripts/append_metadata.cmake):
+[`scripts/append_metadata.cmake`](https://github.com/duckdb/duckdb/blob/3b0e3274be8ab4a2d651664a90259d6ec9644765/scripts/append_metadata.cmake):
 a 22-byte custom-section prefix, eight reversed 32-byte metadata fields, and a
 256-byte zero signature. The fields record metadata format `4`, platform,
 DuckDB version, extension version, ABI type, and three empty reserved fields.

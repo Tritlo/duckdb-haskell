@@ -29,6 +29,7 @@ module V2Test (
   statementFails,
   tests,
   withBytes,
+  withCastScalar,
   withConnection,
   withFactory,
   withHandle,
@@ -649,51 +650,55 @@ testAggregate = do
   readIORef failures >>= (@?= [])
   readIORef combinations >>= assertBool "window execution combines aggregate states" . (> 0)
 
+-- | Give a cast builder a scalar function with one standard parameter and an explicit result type. The cast copies
+-- the scalar definition when it takes it, so queries run after the scalar builder has been destroyed.
+withCastScalar
+  :: DuckDBV2FactoryHandle
+  -> DuckDBV2LogicalTypeHandle
+  -> DuckDBV2LogicalTypeHandle
+  -> DuckDBV2ScalarFunctionExecCallbackFn
+  -> (DuckDBV2ScalarFunctionHandle -> IO a)
+  -> IO a
+withCastScalar factory source target execute action =
+  withHandle (c_duckdb_v2_scalar_function_create factory) c_duckdb_v2_scalar_function_destroy $ \scalar -> do
+    withView "v2_cast" $ \name nameLen -> checked (c_duckdb_v2_scalar_function_set_name scalar name nameLen)
+    signature <- output (c_duckdb_v2_scalar_function_get_signature scalar)
+    withView "value" $ \name nameLen ->
+      checked (c_duckdb_v2_function_signature_add_parameter signature name nameLen source (coerce nullPtr) DuckDBV2FunctionParameterKindStandard)
+    checked (c_duckdb_v2_function_signature_set_return_type signature target)
+    checked (c_duckdb_v2_scalar_function_set_exec_callback scalar execute)
+    action scalar
+
 testCast :: IO ()
 testCast = do
   failures <- newIORef []
-  modes <- newIORef []
-  let execute info context err = callbackGuard failures err $ do
+  let execute offset info context err = callbackGuard failures err $ do
         assertBool "cast context is borrowed and non-null" (context /= coerce nullPtr)
-        mode <- output (c_duckdb_v2_cast_function_exec_get_mode info)
-        modifyIORef' modes (mode :)
-        count <- output (c_duckdb_v2_cast_function_exec_get_row_count info)
-        input <- output (c_duckdb_v2_cast_function_exec_get_input info)
-        checked (c_duckdb_v2_vector_flatten input)
-        view <- output (c_duckdb_v2_vector_get_view input)
-        result <- output (c_duckdb_v2_cast_function_exec_get_output info)
+        count <- output (c_duckdb_v2_scalar_function_exec_get_row_count info)
+        values <- output (c_duckdb_v2_scalar_function_exec_get_arg info 0) >>= readArgument count
+        result <- output (c_duckdb_v2_scalar_function_exec_get_result info)
         raw <- output (c_duckdb_v2_vector_get_data_mutable result)
-        forM_ [0 .. fromIntegral count - 1] $ \i -> do
-          index <-
-            if getField @"sel" view == coerce nullPtr
-              then pure i
-              else fromIntegral <$> peekElemOff (coerce (getField @"sel" view) :: Ptr DuckDBV2SelT) i
-          value <- peekElemOff (coerce (getField @"data'" view)) index
-          pokeElemOff (coerce raw) i (value + 100 :: Int64)
-  bracket
-    (DuckDBV2CastFunctionExecCallbackFn <$> toFunPtr (DuckDBV2CastFunctionExecCallbackFn_Aux execute))
-    (freeHaskellFunPtr . getField @"unwrap")
-    $ \executePtr ->
-      withConnection $ \conn -> withFactory conn $ \factory ->
-        withHandle
-          (c_duckdb_v2_factory_create_type_from_id factory DuckDBV2LogicalTypeIdBigInt (coerce nullPtr) (coerce nullPtr) (coerce nullPtr) 0)
-          c_duckdb_v2_logical_type_destroy
-          $ \ty ->
-            withView "v2_shifted" $ \name nameLen -> do
-              withHandle (c_duckdb_v2_custom_type_create factory) c_duckdb_v2_custom_type_destroy $ \custom -> do
-                checked (c_duckdb_v2_custom_type_set_name custom name nameLen)
-                checked (c_duckdb_v2_custom_type_set_base_type custom ty)
-                checked (c_duckdb_v2_connection_register_custom_type conn custom)
-              withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty name nameLen) c_duckdb_v2_logical_type_destroy $ \alias ->
-                withHandle (c_duckdb_v2_cast_function_create factory) c_duckdb_v2_cast_function_destroy $ \function -> do
-                  checked (c_duckdb_v2_cast_function_set_source_type function ty)
-                  checked (c_duckdb_v2_cast_function_set_target_type function alias)
-                  checked (c_duckdb_v2_cast_function_set_exec_callback function executePtr)
-                  checked (c_duckdb_v2_connection_register_cast_function conn function)
-              withResult conn "SELECT CAST(i::BIGINT AS v2_shifted)::BIGINT FROM range(3) t(i)" $ \result -> readIntegers result >>= (@?= [Just 100, Just 101, Just 102])
-              withResult conn "SELECT TRY_CAST(i::BIGINT AS v2_shifted)::BIGINT FROM range(3) t(i)" $ \result -> readIntegers result >>= (@?= [Just 100, Just 101, Just 102])
+        forM_ (zip [0 ..] values) $ \(i, value) -> pokeElemOff (coerce raw) i (value + offset)
+      withExecute offset =
+        bracket
+          (DuckDBV2ScalarFunctionExecCallbackFn <$> toFunPtr (DuckDBV2ScalarFunctionExecCallbackFn_Aux (execute offset)))
+          (freeHaskellFunPtr . getField @"unwrap")
+  withExecute 100 $ \cast -> withExecute 200 $ \tryCast ->
+    withConnection $ \conn -> withFactory conn $ \factory -> withType factory "BIGINT" $ \ty -> withView "v2_shifted" $ \name nameLen -> do
+      withHandle (c_duckdb_v2_custom_type_create factory) c_duckdb_v2_custom_type_destroy $ \custom -> do
+        checked (c_duckdb_v2_custom_type_set_name custom name nameLen)
+        checked (c_duckdb_v2_custom_type_set_base_type custom ty)
+        checked (c_duckdb_v2_connection_register_custom_type conn custom)
+      withHandle (c_duckdb_v2_factory_create_type_with_alias factory ty name nameLen) c_duckdb_v2_logical_type_destroy $ \alias ->
+        withHandle (c_duckdb_v2_cast_function_create factory) c_duckdb_v2_cast_function_destroy $ \function -> do
+          checked (c_duckdb_v2_cast_function_set_source_type function ty)
+          checked (c_duckdb_v2_cast_function_set_target_type function alias)
+          withCastScalar factory ty alias cast $ \scalar -> checked (c_duckdb_v2_cast_function_set_function function scalar)
+          withCastScalar factory ty alias tryCast $ \scalar -> checked (c_duckdb_v2_cast_function_set_try_function function scalar)
+          checked (c_duckdb_v2_connection_register_cast_function conn function)
+      withResult conn "SELECT CAST(i::BIGINT AS v2_shifted)::BIGINT FROM range(3) t(i)" $ \result -> readIntegers result >>= (@?= [Just 100, Just 101, Just 102])
+      withResult conn "SELECT TRY_CAST(i::BIGINT AS v2_shifted)::BIGINT FROM range(3) t(i)" $ \result -> readIntegers result >>= (@?= [Just 200, Just 201, Just 202])
   readIORef failures >>= (@?= [])
-  readIORef modes >>= \seen -> assertBool "normal and try cast modes reach the callback" (DuckDBV2CastModeNormal `elem` seen && DuckDBV2CastModeTry `elem` seen)
 
 testVectorMutation :: IO ()
 testVectorMutation = withConnection $ \conn -> withFactory conn $ \factory ->
@@ -873,16 +878,15 @@ testFileSystem =
     (\path -> withCString path $ \name -> removeTestFile name >>= (@?= 0))
     ( \path -> withConnection $ \conn -> do
         fileSystem <- output (c_duckdb_v2_connection_get_file_system conn)
-        withHandle (c_duckdb_v2_file_open_options_create fileSystem) c_duckdb_v2_file_open_options_destroy $ \options -> do
-          checked (c_duckdb_v2_file_open_options_set_flag options DuckDBV2FileFlagRead)
-          checked (c_duckdb_v2_file_open_options_set_flag options DuckDBV2FileFlagWrite)
-          withView path $ \name nameLen ->
-            withHandle (c_duckdb_v2_file_system_open fileSystem name nameLen options) c_duckdb_v2_file_destroy $ \file ->
+        withArrayLen [DuckDBV2FileFlagRead, DuckDBV2FileFlagWrite] $ \flagCount flags ->
+          withView path $ \name nameLen -> do
+            let openFile = c_duckdb_v2_file_system_open fileSystem name nameLen (ConstPtr flags) (fromIntegral flagCount) (coerce nullPtr)
+            withHandle openFile c_duckdb_v2_file_destroy $ \file ->
               withCStringLen "alpha\0omega" $ \(bytes, len) -> allocaBytes (len + 1) $ \buffer -> do
-                checked (c_duckdb_v2_file_write_at file (coerce bytes) (fromIntegral len) 0)
+                output (c_duckdb_v2_file_write_at file (coerce bytes) (fromIntegral len) 0) >>= (@?= fromIntegral len)
                 output (c_duckdb_v2_file_tell file) >>= (@?= 0)
                 output (c_duckdb_v2_file_size file) >>= (@?= fromIntegral len)
-                checked (c_duckdb_v2_file_read_at file buffer (fromIntegral len) 0)
+                output (c_duckdb_v2_file_read_at file buffer (fromIntegral len) 0) >>= (@?= fromIntegral len)
                 peekCStringLen (coerce buffer, len) >>= (@?= "alpha\0omega")
                 output (c_duckdb_v2_file_tell file) >>= (@?= 0)
                 output (c_duckdb_v2_file_read file buffer (fromIntegral len)) >>= (@?= fromIntegral len)

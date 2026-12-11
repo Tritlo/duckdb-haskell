@@ -675,12 +675,11 @@ testCast :: Assertion
 testCast = withConnection ":memory:" \connection -> do
   R.registerCustomType connection "managed_shifted" bigint
   modes <- newIORef []
-  R.registerCast connection bigint (R.TypeExpression "managed_shifted") Nothing \info _ -> do
-    mode <- R.output (c_duckdb_v2_cast_function_exec_get_mode info)
+  R.registerCast connection bigint (R.TypeExpression "managed_shifted") Nothing \mode info _ -> do
     modifyIORef' modes (mode :)
-    count <- R.output (c_duckdb_v2_cast_function_exec_get_row_count info)
-    values <- R.output (c_duckdb_v2_cast_function_exec_get_input info) >>= readIntegers (fromIntegral count)
-    result <- R.output (c_duckdb_v2_cast_function_exec_get_output info)
+    count <- R.output (c_duckdb_v2_scalar_function_exec_get_row_count info)
+    values <- R.output (c_duckdb_v2_scalar_function_exec_get_arg info 0) >>= readIntegers (fromIntegral count)
+    result <- R.output (c_duckdb_v2_scalar_function_exec_get_result info)
     writeIntegers result (map (+ 100) values)
   query_ connection "SELECT CAST(i::BIGINT AS managed_shifted)::BIGINT FROM range(3) t(i)" >>= (@?= map Only ([100, 101, 102] :: [Int64]))
   query_ connection "SELECT TRY_CAST(7::BIGINT AS managed_shifted)::BIGINT" >>= (@?= [Only (107 :: Int64)])
@@ -711,11 +710,11 @@ testCastAliasMembers :: Assertion
 testCastAliasMembers = withConnection ":memory:" \connection -> do
   R.registerCustomType connection "member_shifted" bigint
   calls <- newIORef (0 :: Int)
-  R.registerCast connection bigint (R.TypeExpression "member_shifted") Nothing \info _ -> do
+  R.registerCast connection bigint (R.TypeExpression "member_shifted") Nothing \_ info _ -> do
     modifyIORef' calls (+ 1)
-    count <- R.output (c_duckdb_v2_cast_function_exec_get_row_count info)
-    values <- R.output (c_duckdb_v2_cast_function_exec_get_input info) >>= readIntegers (fromIntegral count)
-    result <- R.output (c_duckdb_v2_cast_function_exec_get_output info)
+    count <- R.output (c_duckdb_v2_scalar_function_exec_get_row_count info)
+    values <- R.output (c_duckdb_v2_scalar_function_exec_get_arg info 0) >>= readIntegers (fromIntegral count)
+    result <- R.output (c_duckdb_v2_scalar_function_exec_get_result info)
     writeIntegers result (map (+ 100) values)
   [(struct, union)] <-
     query_ connection "SELECT {'v': 7::BIGINT::member_shifted}, union_value(v := 7::BIGINT::member_shifted)"
@@ -753,7 +752,7 @@ castFailurePairs =
 -- an exception with the text 'castFailure'.
 registerFailingCast :: Connection -> CastPair -> IO ()
 registerFailingCast conn castPair =
-  R.registerCast conn (castPairSource castPair) (R.TypeExpression (castPairTarget castPair)) Nothing \info _ ->
+  R.registerCast conn (castPairSource castPair) (R.TypeExpression (castPairTarget castPair)) Nothing \_ info _ ->
     writeNullRows info >> throwIO (userError castFailure)
 
 -- | The text of the exception of 'registerFailingCast'.
@@ -792,7 +791,7 @@ testCastFailureCode castPair = withEnvironment \environment ->
 testCastFailureQuery :: Assertion
 testCastFailureQuery = withEnvironment \environment ->
   withCastInstance environment \instance' -> withConnectionOn instance' \conn -> withConnectionOn instance' \other -> do
-    R.registerCast conn bigint (R.TypeExpression "VARCHAR") Nothing \_ _ ->
+    R.registerCast conn bigint (R.TypeExpression "VARCHAR") Nothing \_ _ _ ->
       void (query_ other "SELECT 'abc'::INTEGER" :: IO [Only Int64])
     assertMismatch
       "query"
@@ -801,19 +800,16 @@ testCastFailureQuery = withEnvironment \environment ->
     query_ conn "SELECT 42" >>= (@?= [Only (42 :: Int64)])
     query_ other "SELECT 42" >>= (@?= [Only (42 :: Int64)])
 
--- | An 'SQLError' of the type Conversion, Invalid Input, or Out of Range from
--- the callback of a cast from BIGINT to VARCHAR gives 'ErrorTypeMismatch', and
--- the database stays usable. DuckDB plans this cast as a cast that cannot fail.
--- With the code of the type of the error, DuckDB would raise an INTERNAL error
--- and invalidate the database. See Note [The error code of a failed cast] in
--- "Database.DuckDB.Simple.V2.Registration".
+-- | A cast reports 'ErrorTypeMismatch' for Conversion, Invalid Input, and Out
+-- of Range errors from the callback. Both connections stay usable. See Note
+-- [The error code of a failed cast] in "Database.DuckDB.Simple.V2.Registration".
 testCastTypedErrors :: Assertion
 testCastTypedErrors = withEnvironment \environment -> forM_ [ErrorTypeConversion, ErrorInputInvalid, ErrorInputOutOfRange] \errorType ->
   withCastInstance environment \instance' -> withConnectionOn instance' \conn -> do
     let label = show errorType
         text = "the cast raised " <> Text.pack label
     void (execute_ conn "CREATE TABLE src AS SELECT i::BIGINT AS c FROM range(3000) t(i)")
-    R.registerCast conn bigint (R.TypeExpression "VARCHAR") Nothing \_ _ ->
+    R.registerCast conn bigint (R.TypeExpression "VARCHAR") Nothing \_ _ _ ->
       throwIO SQLError{sqlErrorMessage = text, sqlErrorType = Just errorType, sqlErrorQuery = Nothing, sqlErrorBody = Just text}
     assertMismatch label text (void (query_ conn "SELECT CAST(c AS VARCHAR) FROM src" :: IO [Only Text]))
     query_ conn "SELECT 42" >>= assertEqual label [Only (42 :: Int64)]
@@ -842,7 +838,7 @@ testCastFailureCommit = withEnvironment \environment -> forM_ [Nothing, Just "SY
     void (execute_ conn "CREATE TABLE src AS SELECT i::BIGINT AS c FROM range(10000) t(i)")
     void (execute_ conn "CREATE TABLE dst (x VARCHAR)")
     calls <- newIORef (0 :: Int)
-    R.registerCast conn bigint (R.TypeExpression "VARCHAR") Nothing \info _ -> do
+    R.registerCast conn bigint (R.TypeExpression "VARCHAR") Nothing \_ info _ -> do
       writeNullRows info
       call <- atomicModifyIORef' calls \count -> (count + 1, count + 1)
       when (call >= 5) (throwIO (userError castFailure))
@@ -881,10 +877,10 @@ withCastDatabase environment castPair action = withCastInstance environment \ins
 testCastSecond :: Assertion
 testCastSecond = withConnection ":memory:" \connection -> do
   R.registerCustomType connection "managed_kept" bigint
-  let shift amount info _ = do
-        count <- R.output (c_duckdb_v2_cast_function_exec_get_row_count info)
-        values <- R.output (c_duckdb_v2_cast_function_exec_get_input info) >>= readIntegers (fromIntegral count)
-        result <- R.output (c_duckdb_v2_cast_function_exec_get_output info)
+  let shift amount _ info _ = do
+        count <- R.output (c_duckdb_v2_scalar_function_exec_get_row_count info)
+        values <- R.output (c_duckdb_v2_scalar_function_exec_get_arg info 0) >>= readIntegers (fromIntegral count)
+        result <- R.output (c_duckdb_v2_scalar_function_exec_get_result info)
         writeIntegers result (map (+ amount) values)
   R.registerCast connection bigint (R.TypeExpression "managed_kept") Nothing (shift 100)
   R.registerCast connection bigint (R.TypeExpression "managed_kept") Nothing (shift 200)

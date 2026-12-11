@@ -17,6 +17,9 @@ for the upgrade instructions.
   field names. Their info handles are the data source handles of DuckDB 2.1,
   for example `DuckDBV2DataSourceExecInfoHandle`, and their accessors are
   `c_duckdb_v2_data_source_*`. The library registers them on a data source.
+- `registerCast` and `registerCastWith` pass the cast mode and scalar exec
+  info to the callback. `registerCastWith` takes the source type, target type,
+  and optional implicit cast cost.
 - Read VARIANT values with `duckdb_v2_value_variant_to_value`. The reader runs
   no SQL and needs no helper connection or private instance, so session
   settings and macros do not change a read. The `Variant` payload keeps its

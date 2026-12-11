@@ -395,12 +395,10 @@ text, for example "Conversion Error: " for the code of ErrorTypeConversion, and
   and its body in the same way.
 - An SQLError of a type of typesWithoutOwnCode writes the code DuckDBV2ErrorApi
   and its message.
-- DuckDB cannot raise some codes again with their own type. Six codes
-  have no exception type in the map of the C API (TryGetExceptionTypeFromErrorCode
-  in capi_v2.cpp): the codes of ErrorApi, ErrorIOFileNotFound,
-  ErrorIOReadFailure, ErrorIOEof, ErrorInputParameterInvalid, and
-  ErrorInputMetadataDeferred. DuckDB raises them as Invalid Input, so the outer
-  statement fails with ErrorInputInvalid and "Invalid Input Error: ".
+- DuckDB's C API reports ErrorIOReadFailure and ErrorIOEof as ErrorIOGeneral
+  when they pass through a callback. It raises ErrorApi,
+  ErrorInputParameterInvalid, and ErrorInputMetadataDeferred as Invalid Input.
+  See TryGetExceptionTypeFromErrorCode in capi_v2.cpp.
 - Each other exception writes the code DuckDBV2ErrorApi and failureText: an
   SQLError without a type, a userError, or another exception.
 - A cast callback runs through runCallbackWith and not through this rule. It

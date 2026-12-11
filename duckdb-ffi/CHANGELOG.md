@@ -5,24 +5,27 @@ for the upgrade instructions.
 
 ## 2.1.0.0
 
-- Pin the headers to DuckDB commit `c3bea7d6` on upstream `main`, the base of
-  the 2.1.0 release. Nix builds this commit as version 2.1.0. The release
+- Pin the headers to DuckDB commit `3b0e3274` on upstream `main`.
+  Nix builds this commit as version 2.1.0. The release
   archives in `native.sha256` stay at 2.0.1 until upstream publishes 2.1.0.
 - `Database.DuckDB.FFI` keeps its 548 functions. DuckDB adds the GEOGRAPHY
   type (`DUCKDB_TYPE_GEOGRAPHY`), and decimals wider than 38 digits.
-- `Database.DuckDB.FFI.V2` has 748 functions. DuckDB removes `duckdb_v2_str`
+- `Database.DuckDB.FFI.V2` has 916 functions. DuckDB removes `duckdb_v2_str`
   and `duckdb_v2_identifier_t`. Each function and callback that used them takes
   a pointer and a byte length.
 - Table functions and the COPY FROM side of copy functions scan with a data
   source (`duckdb_v2_data_source_*`). The `table_function` and `copy_from`
   scan callbacks are removed.
+- Custom casts use separate scalar functions for `CAST` and `TRY_CAST`.
+  File opens take flags and optional metadata. Positioned reads and writes
+  return byte counts. See MIGRATION.md for the changed signatures.
 - Add `duckdb_v2_value_variant_to_value`. It gives the value that a VARIANT
   holds, with its own type.
 - DECIMAL widths and scales are `uint32_t`. `c_duckdb_v2_parse_sql` takes the
   length of the SQL text.
-- Add secrets, crypto providers, an instance object cache, streaming operators
-  and table in-out functions, profiling information, virtual columns, and
-  owned statistics.
+- Add secrets, crypto providers, an instance object cache, virtual file systems
+  and catalogs, streaming operators and table in-out functions, profiling
+  information, virtual columns, and owned statistics.
 
 ## 2.0.1.0
 

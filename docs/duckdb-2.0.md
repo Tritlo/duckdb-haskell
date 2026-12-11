@@ -9,8 +9,8 @@ pinned commit. `duckdb-simple` uses the V2 API and requires exactly DuckDB
 
 The client headers in `duckdb-ffi/cbits/duckdb.h` and `duckdb_v2.h` come from
 upstream `main` at commit
-[c3bea7d613bd28a9ef7408b12d55e2134ba2e83a](https://github.com/duckdb/duckdb/commit/c3bea7d613bd28a9ef7408b12d55e2134ba2e83a),
-the base of the 2.1.0 release. `duckdb-ffi/vendor/duckdb-api.json` records
+[3b0e3274be8ab4a2d651664a90259d6ec9644765](https://github.com/duckdb/duckdb/commit/3b0e3274be8ab4a2d651664a90259d6ec9644765).
+`duckdb-ffi/vendor/duckdb-api.json` records
 this commit with the ref `v2.1.0`.
 `duckdb-ffi/cbits/duckdb-LICENSE` contains the upstream license.
 The headers and license are unmodified upstream files.
@@ -26,7 +26,7 @@ tools outside the Hackage packages.
 The retained header declares 548 functions. It includes nanosecond TIMESTAMPTZ
 values and the `DUCKDB_ERROR_DATA_CORRUPTION` and
 `DUCKDB_ERROR_RESOURCE_IN_USE` error tags, and DuckDB 2.1 adds
-`DUCKDB_TYPE_GEOGRAPHY`. The V2 header declares 748 functions. Its upstream
+`DUCKDB_TYPE_GEOGRAPHY`. The V2 header declares 916 functions. Its upstream
 function-table version is still 2.0.0. The extension footer must name the binary
 release, `v2.1.0`. See [extension packaging](../dev/extensions/PACKAGING.md).
 
@@ -82,9 +82,9 @@ After a `duckdb_v2_result_render_box` error, check the result slot and destroy
 any owned handle that remains. The pinned implementation checks the render mode
 and view arguments before it transfers ownership. These argument errors leave
 the result intact. After transfer, it clears the slot on success and failure.
-See the [validation before transfer](https://github.com/duckdb/duckdb/blob/c3bea7d613bd28a9ef7408b12d55e2134ba2e83a/src/main/capi/v2/capi_v2_result.cpp#L469).
+See the [validation before transfer](https://github.com/duckdb/duckdb/blob/3b0e3274be8ab4a2d651664a90259d6ec9644765/src/main/capi/v2/capi_v2_result.cpp#L469).
 
-The [upstream versioning rules](https://github.com/duckdb/duckdb/blob/c3bea7d613bd28a9ef7408b12d55e2134ba2e83a/api_spec/VERSIONING.md)
+The [upstream versioning rules](https://github.com/duckdb/duckdb/blob/3b0e3274be8ab4a2d651664a90259d6ec9644765/api_spec/VERSIONING.md)
 define stable, deprecated, unstable, and removed lifecycle states. Headers
 default to the newest specified version. To use unstable declarations, enable
 them explicitly and target the newest API. Extension headers use versioned
@@ -176,7 +176,7 @@ build and its installed extensions.
 | Table in-out functions (DuckDB 2.1) | `createTableInOutFunction` and `V2.Registration.registerTableInOutFunction` |
 | Secrets and the instance object cache (DuckDB 2.1) | `Secret` and `ObjectCache` |
 | Multi-file functions, table partitioning, batch claiming | `Copy.registerMultiFileFunction`, `V2.Copy`, and `V2.Registration.TableCallbacks` |
-| Replacement scans, file systems, logging, extension entry points | Typed `Registration`, `V2.Registration`, `FileSystem`, `Logging`, `V2.Logging`, and `Extension`. V2 has no custom file-system registration. See [the extension recipe](../dev/extensions/README.md). |
+| Replacement scans, file systems, logging, extension entry points | Typed `Registration`, `V2.Registration`, `FileSystem`, `Logging`, `V2.Logging`, and `Extension`. Virtual file-system registration is available through raw V2. See [the extension recipe](../dev/extensions/README.md). |
 | Custom options, macro and pragma functions, function documentation, query profiles | `Config`, `V2.Config`, `Extension`, `V2.Registration`, `Pragma`, `V2.Pragma`, `V2.FunctionDocs`, and `QueryMetrics` |
 
 Appender access uses the retained API.

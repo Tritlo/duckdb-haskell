@@ -24,8 +24,8 @@ module Database.DuckDB.Simple.FileSystem (
   removePath,
 ) where
 
-import Control.Exception (bracket)
-import Control.Monad (when)
+import Control.Exception (bracket, throwIO)
+import Control.Monad (unless, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI
 import Data.IORef (modifyIORef', newIORef, readIORef)
@@ -36,6 +36,7 @@ import Database.DuckDB.Simple.Internal (Connection, withConnectionHandle)
 import Database.DuckDB.Simple.Native
 import Foreign.C.ConstPtr (ConstPtr (..))
 import Foreign.C.Types (CChar)
+import Foreign.Marshal.Array (withArrayLen)
 import Foreign.Ptr (castPtr, freeHaskellFunPtr, nullPtr)
 import HsBindgen.Runtime.Support.FunPtr (toFunPtr)
 
@@ -44,14 +45,27 @@ newtype FileHandle = FileHandle DuckDBV2FileHandle
 
 -- | Open a file for one action. Release its handle on every exit path.
 withFileHandle :: Connection -> FilePath -> [FileFlag] -> (FileHandle -> IO a) -> IO a
-withFileHandle conn path flags action
-  | '\0' `elem` path = throwInvalidArgument "file path contains NUL"
-  | otherwise = withConnectionHandle conn \handle -> do
-      fs <- output (c_duckdb_v2_connection_get_file_system handle)
-      bracket (output (c_duckdb_v2_file_open_options_create fs)) (destroy c_duckdb_v2_file_open_options_destroy) \options -> do
-        mapM_ (checked . c_duckdb_v2_file_open_options_set_flag options . fileFlagToNative) flags
-        withText (Text.pack path) \name nameLength ->
-          bracket (output (c_duckdb_v2_file_system_open fs name nameLength options)) (destroy c_duckdb_v2_file_destroy) (action . FileHandle)
+withFileHandle conn path flags action = withPath conn path \fs name nameLength -> do
+  let has flag = flag `elem` flags
+      writes = has FileFlagWrite
+      creates = has FileFlagCreate
+      truncates = has FileFlagCreateNew
+  -- DuckDB's assertion builds reject conflicting flags at the file system.
+  unless (has FileFlagRead || writes) $
+    throwInvalidArgument "file flags must include read or write"
+  when ((creates || truncates || has FileFlagAppend) && not writes) $
+    throwInvalidArgument "create and append file flags require write"
+  when (creates && truncates) $
+    throwInvalidArgument "create and create-new file flags cannot be combined"
+  when (has FileFlagExclusiveCreate && not creates) $
+    throwInvalidArgument "the exclusive-create file flag requires create"
+  when (has FileFlagExternalFileCache && writes) $
+    throwInvalidArgument "the external file cache requires a read-only file"
+  withArrayLen (map fileFlagToNative flags) \count nativeFlags ->
+    bracket
+      (output (c_duckdb_v2_file_system_open fs name nameLength (ConstPtr nativeFlags) (fromIntegral count) nullHandle))
+      (destroy c_duckdb_v2_file_destroy)
+      (action . FileHandle)
 
 -- | Read up to the requested byte count and advance the file position. The
 -- buffer and the size that the native call gets come from one value. A count
@@ -76,30 +90,35 @@ writeFileHandleBytes (FileHandle handle) bytes = BS.useAsCStringLen bytes \(ptr,
 
 -- | Read exactly the requested bytes without changing the file position. A
 -- range whose end exceeds the 'Int64' range raises an error before the native
--- call. DuckDB checks the range against the size of the file, and a read past
--- the end raises the error of DuckDB. The function allocates the buffer before
--- that check. The buffer and the size that the native call gets come from one
--- value. The library cannot check that the native call writes no more than
--- that size: the header of DuckDB states it as the contract of the call.
+-- call. A short read at the end of the file raises an I/O error. The buffer
+-- and the size passed to DuckDB come from one value.
 readFileHandleAt :: FileHandle -> Int64 -> Int64 -> IO BS.ByteString
 readFileHandleAt (FileHandle handle) offset requested
   | offset < 0 = throwInvalidArgument "file offset is negative"
   | requested < 0 = throwInvalidArgument "file read size is negative"
   | toInteger requested > toInteger (maxBound :: Int) = throwInvalidArgument "file read size exceeds Int range"
   | toInteger offset + toInteger requested > toInteger (maxBound :: Int64) = throwInvalidArgument "file read range exceeds Int64 range"
-  | otherwise = BSI.create size \buffer -> checked (c_duckdb_v2_file_read_at handle (castPtr buffer) (fromIntegral size) (fromIntegral offset))
+  | otherwise = BSI.create size \buffer -> do
+      count <- output (c_duckdb_v2_file_read_at handle (castPtr buffer) (fromIntegral size) (fromIntegral offset))
+      when (count > fromIntegral size) $ throwInternalError "native file read exceeds buffer size"
+      when (count < fromIntegral size) $
+        throwIO (SQLError "IO Error: Could not read enough bytes from file" (Just ErrorIOGeneral) Nothing Nothing)
   where
     size = fromIntegral requested :: Int
 
 -- | Write all bytes at an offset without changing the file position. A range
--- whose end exceeds the 'Int64' range raises an error.
+-- whose end exceeds the 'Int64' range raises an error. A short write raises
+-- an I/O error.
 writeFileHandleAt :: FileHandle -> Int64 -> BS.ByteString -> IO ()
 writeFileHandleAt (FileHandle handle) offset bytes
   | offset < 0 = throwInvalidArgument "file offset is negative"
   | toInteger offset + toInteger (BS.length bytes) > toInteger (maxBound :: Int64) =
       throwInvalidArgument "file write range exceeds Int64 range"
-  | otherwise = BS.useAsCStringLen bytes \(ptr, count) ->
-      checked (c_duckdb_v2_file_write_at handle (ConstPtr (castPtr ptr)) (fromIntegral count) (fromIntegral offset))
+  | otherwise = BS.useAsCStringLen bytes \(ptr, size) -> do
+      count <- output (c_duckdb_v2_file_write_at handle (ConstPtr (castPtr ptr)) (fromIntegral size) (fromIntegral offset))
+      when (count > fromIntegral size) $ throwInternalError "native file write exceeds buffer size"
+      when (count < fromIntegral size) $
+        throwIO (SQLError "IO Error: Could not write all bytes to file" (Just ErrorIOGeneral) Nothing Nothing)
 
 -- | Return the current byte position.
 fileHandleTell :: FileHandle -> IO Int64

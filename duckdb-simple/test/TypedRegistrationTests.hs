@@ -303,7 +303,7 @@ testCallbackErrorTypes = withDirectory \directory -> withConnection ":memory:" \
   createTableFunction conn "error_init" ["n"] \() -> failing >> pure [Only (1 :: Int64)]
   createTableFunction conn "error_exec" ["n"] \() -> unsafeInterleaveIO (failing >> pure [Only (1 :: Int64)])
   registerCustomType conn "error_target" (TypeExpression "BIGINT")
-  R.registerCast conn (TypeExpression "BIGINT") (TypeExpression "error_target") Nothing \_ _ -> failing
+  R.registerCast conn (TypeExpression "BIGINT") (TypeExpression "error_target") Nothing \_ _ _ -> failing
   registerPragmaFunction conn "error_query_pragma" [] (QueryPragma \() -> failing >> pure "SELECT 1")
   registerPragmaFunction conn "error_exec_pragma" [] (ExecPragma \() -> failing)
   registerCustomOption conn (customOption "error_option" (TypeExpression "BIGINT")){customOptionUpdate = Just \_ -> failing}
@@ -395,9 +395,6 @@ testCallbackErrorPolicy = do
         , ErrorConfigurationPermission
         , ErrorResourceInUse
         , ErrorApi
-        , ErrorIOFileNotFound
-        , ErrorIOReadFailure
-        , ErrorIOEof
         , ErrorInputParameterInvalid
         , ErrorInputMetadataDeferred
         , ErrorIONetwork
@@ -406,6 +403,7 @@ testCallbackErrorPolicy = do
         ]
       expectedType errorType
         | errorType `elem` invalidInput = ErrorInputInvalid
+        | errorType `elem` [ErrorIOReadFailure, ErrorIOEof] = ErrorIOGeneral
         | otherwise = errorType
   outcomes
     @?= [ (errorType, Just (expectedType errorType), [Only 0], [Only 42], [Only 42])
@@ -1967,7 +1965,7 @@ closureKinds =
     , \token -> withConnection ":memory:" \conn -> do
         registerCustomType conn "closure_type" (TypeExpression "BIGINT")
         -- The callback reads the token in each call, so its closure keeps the token.
-        R.registerCast conn (TypeExpression "BIGINT") (TypeExpression "closure_type") Nothing \info _ ->
+        R.registerCast conn (TypeExpression "BIGINT") (TypeExpression "closure_type") Nothing \_ info _ ->
           readIORef token >> writeNullRows info
         query_ conn "SELECT CAST(41::BIGINT AS closure_type) IS NULL" >>= (@?= [Only True])
     )

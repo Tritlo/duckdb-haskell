@@ -33,10 +33,10 @@ import qualified Data.Text as Text
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Time.LocalTime (LocalTime, utc, utcToLocalTime)
 import Database.DuckDB.FFI.V2 (
-  DuckDBV2CastFunctionExecInfoHandle,
+  DuckDBV2ScalarFunctionExecInfoHandle,
   DuckDBV2VectorHandle,
-  c_duckdb_v2_cast_function_exec_get_output,
-  c_duckdb_v2_cast_function_exec_get_row_count,
+  c_duckdb_v2_scalar_function_exec_get_result,
+  c_duckdb_v2_scalar_function_exec_get_row_count,
   c_duckdb_v2_value_create_timestamp,
   c_duckdb_v2_value_create_timestamp_ms,
   c_duckdb_v2_value_create_timestamp_ns,
@@ -221,10 +221,10 @@ writeIntegers vector values = do
 
 -- | Write NULL to each row of the output vector of a cast call. The function
 -- reads no input row.
-writeNullRows :: DuckDBV2CastFunctionExecInfoHandle -> IO ()
+writeNullRows :: DuckDBV2ScalarFunctionExecInfoHandle -> IO ()
 writeNullRows info = do
-  rows <- output (c_duckdb_v2_cast_function_exec_get_row_count info)
-  vector <- output (c_duckdb_v2_cast_function_exec_get_output info)
+  rows <- output (c_duckdb_v2_scalar_function_exec_get_row_count info)
+  vector <- output (c_duckdb_v2_scalar_function_exec_get_result info)
   checked (c_duckdb_v2_vector_set_size vector rows)
   checked (c_duckdb_v2_vector_flatten vector)
   forM_ [0 .. fromIntegral rows - 1 :: Int] $ \row -> checked (c_duckdb_v2_vector_set_null vector (fromIntegral row))

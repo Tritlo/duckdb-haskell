@@ -179,6 +179,7 @@ data ErrorType
   | ErrorIOGeneral
   | ErrorIONetwork
   | ErrorIOHTTP
+  | ErrorIOFileExists
   | ErrorInputInvalid
   | ErrorInputParameterInvalid
   | ErrorInputOutOfRange
@@ -233,6 +234,7 @@ errorTypeCodes =
   , (ErrorIOGeneral, DuckDBV2ErrorIOGeneral)
   , (ErrorIONetwork, DuckDBV2ErrorIONetwork)
   , (ErrorIOHTTP, DuckDBV2ErrorIOHTTP)
+  , (ErrorIOFileExists, DuckDBV2ErrorIOFileExists)
   , (ErrorInputInvalid, DuckDBV2ErrorInputInvalid)
   , (ErrorInputParameterInvalid, DuckDBV2ErrorInputParameterInvalid)
   , (ErrorInputOutOfRange, DuckDBV2ErrorInputOutOfRange)

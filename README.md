@@ -18,7 +18,7 @@ The package generates bindings from the pinned DuckDB 2.1 client headers with
   appenders, and Arrow integration.
 - Generates native types, layouts, callbacks, and calling-convention adapters.
 - Includes integration tests for the native bindings.
-- Covers all 548 retained and 748 V2 functions in the pinned 2.1.0 headers.
+- Covers all 548 retained and 916 V2 functions in the pinned 2.1.0 headers.
 - `Database.DuckDB.FFI.V2` includes unstable C declarations and requires
   exactly DuckDB 2.1.0.
 

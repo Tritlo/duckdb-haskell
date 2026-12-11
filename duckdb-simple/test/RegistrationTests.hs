@@ -16,7 +16,9 @@ import Control.Monad (forM, forM_, void, when)
 import Data.IORef (IORef, atomicModifyIORef', mkWeakIORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import Data.Maybe (isNothing)
+import qualified Data.Monoid as Monoid
 import Data.Proxy (Proxy (..))
+import qualified Data.Semigroup as Semigroup
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Database.DuckDB.FFI.V2
@@ -509,18 +511,24 @@ testTablePlanAndMetrics = withConnection ":memory:" \connection -> do
     nodes node = node : concatMap nodes (Metrics.metricsChildren node)
 
 testSecrets :: Assertion
-testSecrets = withConnection ":memory:" \connection -> do
+testSecrets = withConnectionWithOptions ":memory:" defaultConnectionOptions{connectionCallbackLockWait = Just 0} \connection -> do
   let secretType =
         Secret.SecretType
           { Secret.secretTypeName = "haskell_token"
           , Secret.secretTypeProvider = "config"
           , Secret.secretTypeDefault = True
           , Secret.secretTypeParameters = [("token", R.TypeExpression "VARCHAR")]
-          , Secret.secretTypeCreate = \request ->
+          , Secret.secretTypeCreate = \request -> do
+              blocked (Secret.getSecret connection "missing")
+              blocked (Secret.lookupSecret connection "s3://bucket/key" "haskell_token")
               pure ([(key, upper value) | (key, value) <- Secret.secretValues request], ["token"])
           }
       upper (FieldText text) = FieldText (Text.toUpper text)
       upper value = value
+      blocked action =
+        try action >>= \case
+          Left err -> sqlErrorType err @?= Just ErrorResourceInUse
+          Right _ -> assertFailure "expected the connection lock to reject re-entry"
   Secret.registerSecretType connection secretType
   void (execute_ connection "CREATE SECRET from_sql (TYPE haskell_token, TOKEN 'abc', SCOPE 's3://bucket')")
   Just stored <- Secret.getSecret connection "from_sql"
@@ -533,8 +541,13 @@ testSecrets = withConnection ":memory:" \connection -> do
     Secret.createSecret
       connection
       Secret.SecretConflictError
-      (Secret.secret "haskell_token"){Secret.secretName = "from_haskell", Secret.secretValues = [("token", FieldText "xyz")]}
+      (Secret.secret "haskell_token")
+        { Secret.secretName = "from_haskell"
+        , Secret.secretValues = [("token", FieldText "xyz")]
+        , Secret.secretRedactedKeys = ["ignored\0key"]
+        }
   Secret.secretValues created @?= [("token", FieldText "XYZ")]
+  Secret.secretRedactedKeys created @?= ["token"]
   Just (scoped, scopedScore) <- Secret.lookupSecret connection "s3://bucket/key" "haskell_token"
   Secret.secretName scoped @?= "from_sql"
   Just (unscoped, unscopedScore) <- Secret.lookupSecret connection "gs://other" "haskell_token"
@@ -556,6 +569,13 @@ testObjectCache = withEnvironment \environment -> withInstance environment [] \i
   ObjectCache.deleteCachedObject (Proxy @Int) inst "answer"
   ObjectCache.cachedObject inst "answer" make >>= (@?= 42)
   readIORef runs >>= (@?= 2)
+  -- The constructors have the same name in different modules.
+  let monoidFirst = Monoid.First (Just (1 :: Int))
+      semigroupFirst = Semigroup.First (2 :: Int)
+  ObjectCache.cachedObject inst "first" (pure monoidFirst) >>= (@?= monoidFirst)
+  ObjectCache.cachedObject inst "first" (pure semigroupFirst) >>= (@?= semigroupFirst)
+  ObjectCache.deleteCachedObject (Proxy @(Monoid.First Int)) inst "first"
+  ObjectCache.cachedObject inst "first" (pure (Semigroup.First 3)) >>= (@?= semigroupFirst)
   -- A failed action keeps no value.
   try (ObjectCache.cachedObject inst "failed" (throwIO (userError "no value") :: IO Int)) >>= \case
     Left (_ :: SQLError) -> pure ()

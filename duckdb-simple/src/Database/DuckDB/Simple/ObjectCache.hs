@@ -23,7 +23,7 @@ import Data.Dynamic (Dynamic, fromDynamic, toDyn)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Data.Typeable (Typeable, typeRep)
+import Data.Typeable (Typeable, typeRep, typeRepFingerprint)
 import Database.DuckDB.Simple.Callback (callbackStateDestructor, runCallback)
 import Database.DuckDB.Simple.Internal (Instance, withInstanceHandle)
 import Database.DuckDB.Simple.Native
@@ -37,7 +37,8 @@ import HsBindgen.Runtime.Support.FunPtr (toFunPtr)
 -- value, and give it. Two threads that ask for the same key at the same time
 -- run the action one time: the other thread waits and gets the same value. When
 -- the action raises an exception, the cache keeps no value, and the exception
--- is an t'SQLError'.
+-- is an t'SQLError'. The action must avoid using the same instance's object
+-- cache. Calls for the same key wait for the action to finish.
 cachedObject :: forall a. (Typeable a) => Instance -> Text -> IO a -> IO a
 cachedObject inst key create = withInstanceHandle inst \handle -> do
   cache <- output (c_duckdb_v2_instance_get_object_cache handle)
@@ -45,6 +46,7 @@ cachedObject inst key create = withInstanceHandle inst \handle -> do
 
 -- | 'cachedObject' with the object cache of the instance of a callback context.
 -- Use it inside a callback. The context is borrowed for the time of the call.
+-- The creation action must avoid using the same instance's object cache.
 contextCachedObject :: forall a. (Typeable a) => DuckDBV2ContextHandle -> Text -> IO a -> IO a
 contextCachedObject context key create = do
   cache <- output (c_duckdb_v2_context_get_object_cache context)
@@ -80,4 +82,4 @@ getOrCreate cache key create = do
 
 -- | The entry type of a Haskell type in the object cache.
 cacheType :: forall a. (Typeable a) => Proxy a -> Text
-cacheType proxy = "duckdb-simple:" <> Text.pack (show (typeRep proxy))
+cacheType proxy = "duckdb-simple:" <> Text.pack (show (typeRepFingerprint (typeRep proxy)))

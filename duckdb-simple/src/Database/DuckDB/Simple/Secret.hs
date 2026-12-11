@@ -37,10 +37,11 @@ import Database.DuckDB.Simple.Callback (
   runCallback,
   targetCastFactory,
   withCallbackResources,
+  withRegistrationFactory,
   withTarget,
  )
 import Database.DuckDB.Simple.FromField (FieldValue)
-import Database.DuckDB.Simple.Internal (Connection, connectionInstance, instanceCastFactory, withConnectionHandle)
+import Database.DuckDB.Simple.Internal (Connection, connectionInstance, instanceCastFactory, withConnectionHandle, withConnectionLock)
 import Database.DuckDB.Simple.LogicalRep (TypeDeclaration)
 import Database.DuckDB.Simple.Materialize (ReadFactory (..), callbackReadFactory, materializeValue)
 import Database.DuckDB.Simple.Native
@@ -88,7 +89,7 @@ data SecretConflict
 -- 'secretRedactedKeys' of the argument: the provider decides which keys are
 -- redacted. A disabled @enable_external_access@ raises t'SQLError'.
 createSecret :: Connection -> SecretConflict -> Secret -> IO Secret
-createSecret conn conflict description = withConnectionHandle conn \native -> withConnectionFactory native \factory -> do
+createSecret conn conflict description = withConnectionLock conn $ withConnectionHandle conn \native -> withConnectionFactory native \factory -> do
   casts <- instanceCastFactory (connectionInstance conn)
   bracket (output (c_duckdb_v2_secret_create factory)) (destroy c_duckdb_v2_secret_destroy) \handle -> do
     writeSecret factory handle description
@@ -100,7 +101,7 @@ createSecret conn conflict description = withConnectionHandle conn \native -> wi
 -- | Copy the secret with a name, from any storage. 'Nothing' means that no
 -- secret has the name.
 getSecret :: Connection -> Text -> IO (Maybe Secret)
-getSecret conn name = withConnectionHandle conn \native -> do
+getSecret conn name = withConnectionLock conn $ withConnectionHandle conn \native -> do
   casts <- instanceCastFactory (connectionInstance conn)
   withText name \text textLength ->
     copyOptionalSecret (InstanceFactory casts) (output (c_duckdb_v2_connection_get_secret_by_name native text textLength))
@@ -112,7 +113,7 @@ getSecret conn name = withConnectionHandle conn \native -> do
 -- the lowest score. Compare scores only with each other. 'Nothing' means that
 -- no secret matches.
 lookupSecret :: Connection -> Text -> Text -> IO (Maybe (Secret, Int64))
-lookupSecret conn path kind = withConnectionHandle conn \native -> do
+lookupSecret conn path kind = withConnectionLock conn $ withConnectionHandle conn \native -> do
   casts <- instanceCastFactory (connectionInstance conn)
   alloca \score -> do
     found <-
@@ -178,14 +179,11 @@ registerSecretTypeOn target SecretType{secretTypeName, secretTypeProvider, secre
           withText secretTypeName \text textLength -> checked (c_duckdb_v2_secret_function_set_type function text textLength)
           withText secretTypeProvider \text textLength -> checked (c_duckdb_v2_secret_function_set_provider function text textLength)
           checked (c_duckdb_v2_secret_function_set_default function (if secretTypeDefault then 1 else 0))
-          withSecretFactory target \factory ->
+          withRegistrationFactory target \factory ->
             forM_ secretTypeParameters \(name, dtype) -> withTypeDeclaration factory dtype \logical ->
               withText name \text textLength -> checked (c_duckdb_v2_secret_function_add_named_parameter function text textLength logical)
           installCallbacks
           register
-  where
-    withSecretFactory (ConnectionTarget conn) action = withConnectionHandle conn \native -> withConnectionFactory native action
-    withSecretFactory (ExtensionTarget _ context) action = withContextFactory context action
 
 -- | Map a conflict rule to its native value.
 conflictToNative :: SecretConflict -> DuckDBV2SecretOnConflict
@@ -220,12 +218,12 @@ readSecret factory handle = do
 -- | Write the properties, scope, and keys of a new secret. An empty property
 -- is not written.
 writeSecret :: DuckDBV2FactoryHandle -> DuckDBV2SecretHandle -> Secret -> IO ()
-writeSecret factory handle Secret{secretType, secretProvider, secretName, secretStorage, secretPersistType, secretScope, secretValues, secretRedactedKeys} = do
+writeSecret factory handle Secret{secretType, secretProvider, secretName, secretStorage, secretPersistType, secretScope, secretValues} = do
   forM_ (zip properties [secretType, secretProvider, secretName, secretStorage, secretPersistType]) \(property, value) ->
     unless (Text.null value) $
       withText value \text textLength -> checked (c_duckdb_v2_secret_set_property handle property text textLength)
   forM_ secretScope \prefix -> withText prefix \text textLength -> checked (c_duckdb_v2_secret_add_scope handle text textLength)
-  writeKeys factory handle secretValues secretRedactedKeys
+  writeKeys factory handle secretValues []
 
 -- | Write keys and their values, and the names of redacted keys, to a borrowed
 -- secret.

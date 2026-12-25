@@ -673,7 +673,7 @@ builds. CI does this too. Source archives include those artefacts. See the
 This guide covers the changes needed when upgrading this repository from the
 DuckDB 1.4 line to the DuckDB 1.5 line.
 This part describes `duckdb-ffi` 1.5.6.0 and `duckdb-simple` 0.3.0.0. The part
-[DuckDB 2.0](#duckdb-20) gives the changes of the later releases.
+[DuckDB 2.0](#duckdb-15-to-200) gives the changes of the later releases.
 
 - `duckdb-ffi` uses the DuckDB `1.5.6` C header. The native minimum is 1.5.3.
 - `duckdb-simple` now depends on `duckdb-ffi-1.5`.
